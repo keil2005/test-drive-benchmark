@@ -60,6 +60,11 @@ class ProcessingWorker(
             val trialSpl = AudioDsp.aWeightedDb(File(trial.pcmFile))
             android.util.Log.i("ProcessingWorker", "声压级完成 baseSpl=$baseSpl trialSpl=$trialSpl 耗时${System.currentTimeMillis() - t0}ms")
 
+            // 噪声频谱（1/3 倍频程，20Hz-20kHz，整段算一次各路段共享）
+            val t1 = System.currentTimeMillis()
+            val noiseSpectrumJson = buildNoiseSpectrum(File(base.pcmFile), File(trial.pcmFile))
+            android.util.Log.i("ProcessingWorker", "噪声频谱完成 耗时${System.currentTimeMillis() - t1}ms")
+
             // 3. 逐匹配路段切 IMU 算特征 + 评分 + 落库
             val now = System.currentTimeMillis()
             for ((i, seg) in matched.withIndex()) {
@@ -92,6 +97,7 @@ class ProcessingWorker(
                         baseTrackJson = baseTrackJson,
                         trialTrackJson = trialTrackJson,
                         profileJson = profileJson,
+                        noiseSpectrumJson = noiseSpectrumJson,
                         createdAt = now
                     ))
                 }
@@ -116,6 +122,22 @@ class ProcessingWorker(
         }
     }
 
+    /** 计算 base/trial 的 1/3 倍频程噪声频谱，序列化为 JSON（空则返回空串） */
+    private fun buildNoiseSpectrum(basePcm: File, trialPcm: File): String {
+        val baseDb = com.keilz.testdrive.dsp.AudioSpectrum.thirdOctaveDb(basePcm)
+        val trialDb = com.keilz.testdrive.dsp.AudioSpectrum.thirdOctaveDb(trialPcm)
+        if (baseDb.isEmpty() || trialDb.isEmpty()) return ""
+        val centers = com.keilz.testdrive.dsp.AudioSpectrum.BAND_CENTERS
+        val bands = mutableListOf<NoiseSpectrumJson.Band>()
+        for (i in centers.indices) {
+            // 两侧都是静音底（-120）则跳过，避免画一条贴底的平线
+            if (baseDb[i] <= -119.0 && trialDb[i] <= -119.0) continue
+            bands.add(NoiseSpectrumJson.Band(centers[i], baseDb[i], trialDb[i]))
+        }
+        if (bands.isEmpty()) return ""
+        return NoiseSpectrumJson.serialize(bands)
+    }
+
     /** 无有效路段时的兜底：整段比对（室内无 GPS） */
     private fun fallbackWholeSession(
         dao: AppDao, base: SessionEntity, trial: SessionEntity,
@@ -125,6 +147,7 @@ class ProcessingWorker(
     ): Result {
         val baseSpl = AudioDsp.aWeightedDb(basePcmFile)
         val trialSpl = AudioDsp.aWeightedDb(trialPcmFile)
+        val noiseSpectrumJson = buildNoiseSpectrum(basePcmFile, trialPcmFile)
         val bF = extractSegmentFeatures(baseAccel, baseGyro, Long.MIN_VALUE, Long.MAX_VALUE, baseSpl)
         val tF = extractSegmentFeatures(trialAccel, trialGyro, Long.MIN_VALUE, Long.MAX_VALUE, trialSpl)
         val results = scoreFeatures(bF, tF)
@@ -138,6 +161,8 @@ class ProcessingWorker(
                 resultsJson = ResultsJson.serialize(results),
                 baseTrackJson = "",
                 trialTrackJson = "",
+                profileJson = "",
+                noiseSpectrumJson = noiseSpectrumJson,
                 createdAt = System.currentTimeMillis()
             ))
             dao.updateSession(base.copy(status = "DONE"))

@@ -199,6 +199,23 @@ class TestDriveViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 删除单条对比结果（记录管理） */
+    fun deleteComparison(comparisonId: Long) {
+        viewModelScope.launch {
+            dao.deleteComparison(comparisonId)
+            reloadLists()
+        }
+    }
+
+    /** 更新驾驶记录的备注 */
+    fun updateSessionNote(sessionId: Long, note: String) {
+        viewModelScope.launch {
+            val session = dao.getSession(sessionId) ?: return@launch
+            dao.updateSession(session.copy(note = note))
+            reloadLists()
+        }
+    }
+
     fun setPhase(phase: SessionPhase) {
         _state.update { it.copy(phase = phase) }
     }

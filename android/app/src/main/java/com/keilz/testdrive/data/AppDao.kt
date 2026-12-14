@@ -36,6 +36,9 @@ interface AppDao {
     @Query("DELETE FROM comparisons WHERE baseSessionId = :id OR trialSessionId = :id")
     suspend fun deleteComparisonsBySession(id: Long)
 
+    @Query("DELETE FROM comparisons WHERE comparisonId = :id")
+    suspend fun deleteComparison(id: Long)
+
     @Query("DELETE FROM metrics WHERE sessionId = :id")
     suspend fun deleteMetricsBySession(id: Long)
 

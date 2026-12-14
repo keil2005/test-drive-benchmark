@@ -154,6 +154,17 @@ class CaptureService : Service(), SensorEventListener {
                     bytes[i * 2] = (buf[i].toInt() and 0xFF).toByte()
                     bytes[i * 2 + 1] = ((buf[i].toInt() shr 8) and 0xFF).toByte()
                 }
+                // 实时噪声电平：短时 RMS 转相对 dB，推给录制界面
+                var sumSq = 0.0
+                for (i in 0 until n) {
+                    val s = buf[i].toDouble()
+                    sumSq += s * s
+                }
+                val rms = kotlin.math.sqrt(sumSq / n)
+                // 相对满量程 32768 的 dBFS：静音趋近 -90，最响 0。下限钳 -90 避免静音时 -Inf。
+                val db = if (rms < 1.0) -90f
+                    else (20.0 * kotlin.math.log10(rms / 32768.0)).toFloat().coerceIn(-90f, 0f)
+                CaptureState.setNoiseLevelDb(db)
                 // 停止时主线程会 close 流，此处必须捕获竞态异常，否则崩溃
                 try {
                     pcmOut?.write(bytes)
@@ -209,9 +220,13 @@ class CaptureService : Service(), SensorEventListener {
                         writeFloat(event.values[1])
                         writeFloat(event.values[2])
                     }
+                    // 实时垂向加速度（去重力，推 UI 曲线）
+                    val az = event.values[2].toDouble() // 手机坐标 Z：平放朝上时约 +9.8
+                    val azFiltered = highPassGravity(az)
+                    CaptureState.setVertAccel(azFiltered.toFloat())
                     // 航位推算：喂加速度，只记时间戳（角速度在陀螺仪回调里一起算）
                     updateReckoning(tNs, ax = event.values[0].toDouble(),
-                        ay = event.values[1].toDouble(), az = event.values[2].toDouble(),
+                        ay = event.values[1].toDouble(), az = az,
                         gx = 0.0, gy = 0.0, gz = 0.0)
                 }
                 Sensor.TYPE_GYROSCOPE -> {
@@ -253,6 +268,17 @@ class CaptureService : Service(), SensorEventListener {
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    // 一阶高通滤波去除重力直流分量（重力≈0Hz，截止约 0.5Hz）
+    private var gravityFilterPrev = 0.0
+    private var gravityFilterOut = 0.0
+    private fun highPassGravity(input: Double): Double {
+        // y[n] = α·(y[n-1] + x[n] - x[n-1])，α = RC/(RC+dt)，dt=1/200s，RC=0.4s
+        val alpha = 0.4 / (0.4 + 0.005)
+        gravityFilterOut = alpha * (gravityFilterOut + input - gravityFilterPrev)
+        gravityFilterPrev = input
+        return gravityFilterOut
+    }
 
     private fun stopCapture() {
         if (!recording.getAndSet(false)) return

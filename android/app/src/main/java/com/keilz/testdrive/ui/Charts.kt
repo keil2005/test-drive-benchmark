@@ -595,3 +595,149 @@ fun TrajectoryView(
         }
     }
 }
+
+/**
+ * 噪声频谱图（1/3 倍频程，base vs trial 叠加）。
+ * 横轴为对数频率（20 Hz ~ 20 kHz），纵轴为相对声压级（dB）。
+ * 用色带标注汽车 NVH 行业里的"令人不适"频段：
+ *   - 20–200 Hz   低频压耳/轰鸣（鼓音+轰鸣）
+ *   - 1–4 kHz     中高频啸叫/口哨（人耳最敏感）
+ *   - 4–10 kHz    高频异响（squeak/rattle）
+ */
+@Composable
+fun NoiseSpectrumChart(
+    bands: List<com.keilz.testdrive.data.NoiseSpectrumJson.Band>,
+    modifier: Modifier = Modifier
+) {
+    val baseColor = baseColor()
+    val trialColor = trialColor()
+    val gridColor = MaterialTheme.colorScheme.outlineVariant
+    val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+    // 不适频段色带（低饱和，作背景不抢曲线）
+    val band1 = Color(0xFFB39DDB).copy(alpha = 0.10f) // 20-200Hz 紫（压耳/轰鸣）
+    val band2 = Color(0xFFEF9A9A).copy(alpha = 0.14f) // 1-4kHz 红（啸叫）
+    val band3 = Color(0xFFFFB74D).copy(alpha = 0.12f) // 4-10kHz 橙（异响）
+
+    Column(modifier) {
+        // 图例
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            LegendSwatch(baseColor, "基准")
+            LegendSwatch(trialColor, "试驾")
+        }
+        Spacer(Modifier.height(4.dp))
+        Canvas(Modifier.fillMaxWidth().height(220.dp)) {
+            if (bands.isEmpty()) return@Canvas
+            val w = size.width
+            val h = size.height
+            val padLeft = 40.dp.toPx()
+            val padRight = 8.dp.toPx()
+            val padTop = 8.dp.toPx()
+            val padBottom = 24.dp.toPx()
+            val plotW = w - padLeft - padRight
+            val plotH = h - padTop - padBottom
+
+            // 频率对数映射：20 Hz -> 0，20 kHz -> 1
+            val fMin = 20.0
+            val fMax = 20000.0
+            val logMin = ln(fMin)
+            val logMax = ln(fMax)
+            fun xFor(fc: Double): Float =
+                padLeft + ((ln(fc) - logMin) / (logMax - logMin)).toFloat() * plotW
+
+            // dB 范围：取数据范围，下限 -120
+            val allDb = bands.flatMap { listOf(it.baseDb, it.trialDb) }.filter { it > -119.0 }
+            val dbMax = allDb.maxOrNull() ?: -20.0
+            val dbMin = -120.0
+            fun yFor(db: Double): Float {
+                val t = ((db - dbMin) / (dbMax - dbMin)).toFloat().coerceIn(0f, 1f)
+                return padTop + (1f - t) * plotH
+            }
+
+            // 不适频段色带（先画，作背景）
+            fun bandRegion(fLo: Double, fHi: Double, color: Color) {
+                val x0 = xFor(fLo)
+                val x1 = xFor(fHi)
+                drawRect(color, topLeft = Offset(x0, padTop), size = androidx.compose.ui.geometry.Size(x1 - x0, plotH))
+            }
+            bandRegion(20.0, 200.0, band1)
+            bandRegion(1000.0, 4000.0, band2)
+            bandRegion(4000.0, 10000.0, band3)
+
+            // 网格横线（每 20 dB）
+            var gdb = -120.0
+            while (gdb <= dbMax) {
+                val gy = yFor(gdb)
+                drawLine(gridColor.copy(alpha = 0.3f),
+                    Offset(padLeft, gy), Offset(padLeft + plotW, gy), strokeWidth = 1.dp.toPx())
+                gdb += 20.0
+            }
+
+            // 网格竖线（1/3 倍频程刻度：100/1k/10k 主刻度）
+            listOf(100.0, 1000.0, 10000.0).forEach { f ->
+                val gx = xFor(f)
+                drawLine(gridColor.copy(alpha = 0.3f),
+                    Offset(gx, padTop), Offset(gx, padTop + plotH), strokeWidth = 1.dp.toPx())
+            }
+
+            // 频带宽度（1/3 倍频程相邻中心频率间距）
+            val bandWidth = if (bands.size >= 2)
+                (xFor(bands[1].fc) - xFor(bands[0].fc)) * 0.7f
+            else 6.dp.toPx()
+
+            // base 与 trial 棒状频谱（成对，并排）
+            val barW = bandWidth / 2f * 0.85f
+            bands.forEach { b ->
+                val cx = xFor(b.fc)
+                // base 左半，trial 右半
+                if (b.baseDb > -119.0) {
+                    drawRect(baseColor, topLeft = Offset(cx - barW, yFor(b.baseDb)),
+                        size = androidx.compose.ui.geometry.Size(barW, padTop + plotH - yFor(b.baseDb)))
+                }
+                if (b.trialDb > -119.0) {
+                    drawRect(trialColor, topLeft = Offset(cx, yFor(b.trialDb)),
+                        size = androidx.compose.ui.geometry.Size(barW, padTop + plotH - yFor(b.trialDb)))
+                }
+            }
+        }
+        // 底部频率刻度（对数轴主刻度）
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 40.dp, end = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("100 Hz", style = MaterialTheme.typography.labelSmall, color = labelColor)
+            Text("1 kHz", style = MaterialTheme.typography.labelSmall, color = labelColor)
+            Text("10 kHz", style = MaterialTheme.typography.labelSmall, color = labelColor)
+        }
+        // 不适频段说明
+        Spacer(Modifier.height(4.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("低频压耳/轰鸣 20–200Hz", style = MaterialTheme.typography.labelSmall, color = labelColor)
+            Text("·", style = MaterialTheme.typography.labelSmall, color = labelColor)
+            Text("啸叫 1–4kHz", style = MaterialTheme.typography.labelSmall, color = labelColor)
+            Text("·", style = MaterialTheme.typography.labelSmall, color = labelColor)
+            Text("异响 4–10kHz", style = MaterialTheme.typography.labelSmall, color = labelColor)
+        }
+    }
+}
+
+@Composable
+private fun LegendSwatch(color: Color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier
+                .size(10.dp)
+                .background(color, androidx.compose.foundation.shape.RoundedCornerShape(2.dp))
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}

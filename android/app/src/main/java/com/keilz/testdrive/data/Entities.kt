@@ -33,7 +33,8 @@ data class SessionEntity(
     val imuFile: String,           // IMU 二进制文件路径
     val pcmFile: String,           // 音频 PCM 文件路径
     val gpsFile: String,           // GPS 轨迹文件路径
-    val trackFile: String = ""     // 航位推算轨迹文件路径（室内无 GPS 时用）
+    val trackFile: String = "",    // 航位推算轨迹文件路径（室内无 GPS 时用）
+    val note: String = ""          // 用户备注（驾驶记录说明）
 )
 
 /** 指标 */
@@ -65,5 +66,6 @@ data class ComparisonEntity(
     val baseTrackJson: String = "",  // 该路段 base 轨迹点经纬度 JSON
     val trialTrackJson: String = "", // 该路段 trial 轨迹点经纬度 JSON
     val profileJson: String = "",  // 沿距离分窗特征序列 JSON（见 ProfileJson）
+    val noiseSpectrumJson: String = "", // 1/3 倍频程噪声频谱 JSON（见 NoiseSpectrumJson）
     val createdAt: Long
 )
