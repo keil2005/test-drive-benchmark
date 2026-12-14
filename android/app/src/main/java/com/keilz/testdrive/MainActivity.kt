@@ -306,23 +306,23 @@ fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 顶部 hero（品牌渐变 + 标题 + 标语）
-        item {
+        item(key = "hero") {
             BrandHero()
         }
         // 操作区
-        item {
+        item(key = "btn_calibration") {
             Button(onClick = onStartCalibration, modifier = Modifier.fillMaxWidth()) {
                 Text("静止标定 / 姿态自检")
             }
         }
-        item {
+        item(key = "btn_record") {
             Button(onClick = { onStartRecording() }, modifier = Modifier.fillMaxWidth()) {
                 Text("开始录制")
             }
         }
 
         // 会话标题
-        item {
+        item(key = "header_sessions") {
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -336,9 +336,9 @@ fun HomeScreen(
 
         // 会话列表
         if (state.sessions.isEmpty()) {
-            item { Text("暂无会话，先录制一段行程", style = MaterialTheme.typography.bodyMedium) }
+            item(key = "sessions_empty") { Text("暂无会话，先录制一段行程", style = MaterialTheme.typography.bodyMedium) }
         } else {
-            items(state.sessions, key = { it.sessionId }) { s ->
+            items(state.sessions, key = { "session_${it.sessionId}" }) { s ->
                 val isBase = selectedBase == s.sessionId
                 val isTrial = selectedTrial == s.sessionId
                 val selected = isBase || isTrial
@@ -364,7 +364,7 @@ fun HomeScreen(
         }
 
         // 对比按钮
-        item {
+        item(key = "btn_compare") {
             Column {
                 Button(
                     onClick = { selectedBase?.let { b -> selectedTrial?.let { t -> onProcess(b, t) } } },
@@ -385,11 +385,11 @@ fun HomeScreen(
         }
 
         // 对比结果标题
-        item { Text("对比结果", style = MaterialTheme.typography.titleMedium) }
+        item(key = "header_comparisons") { Text("对比结果", style = MaterialTheme.typography.titleMedium) }
 
         // 对比结果（按 base+trial 分组，每组多个路段）
         if (state.comparisons.isEmpty()) {
-            item { Text("暂无对比结果", style = MaterialTheme.typography.bodyMedium) }
+            item(key = "comparisons_empty") { Text("暂无对比结果", style = MaterialTheme.typography.bodyMedium) }
         } else {
             // 按 (baseSessionId, trialSessionId) 分组，保持顺序
             val groups = state.comparisons.groupBy { it.baseSessionId to it.trialSessionId }
@@ -410,7 +410,7 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.primary)
                     }
                 }
-                items(sorted, key = { it.comparisonId }) { c ->
+                items(sorted, key = { "cmp_${it.comparisonId}" }) { c ->
                     ComparisonCard(
                         c,
                         state.sessions,
