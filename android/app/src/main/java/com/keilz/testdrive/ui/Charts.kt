@@ -1,0 +1,597 @@
+package com.keilz.testdrive.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.dp
+import com.keilz.testdrive.data.ComparisonResult
+import com.keilz.testdrive.data.GpsFix
+import com.keilz.testdrive.data.ProfileJson
+import kotlin.math.*
+
+/**
+ * 可视化组件（M5）：归一化雷达图 + 波形/频谱叠加图。
+ * 纯 Compose Canvas 自绘，无第三方图表库依赖。
+ */
+
+@Composable
+fun RadarChart(
+    results: List<ComparisonResult>,
+    modifier: Modifier = Modifier
+) {
+    // 按维度聚合：每个维度取子指标归一化值的平均，得到雷达图 3 个顶点
+    val dims = listOf(
+        com.keilz.testdrive.data.Dimension.FILTER,
+        com.keilz.testdrive.data.Dimension.NVH,
+        com.keilz.testdrive.data.Dimension.ACCEL
+    )
+    val labels = listOf("滤震", "NVH", "加速")
+    val dimValues = dims.map { dim ->
+        val subs = results.filter { it.dimension == dim }
+        if (subs.isEmpty()) 0f
+        else subs.map { r -> (abs(r.delta) / max(r.sigma, 1e-6f) / 3.0f).coerceIn(0f, 1f) }.average().toFloat()
+    }
+
+    Column(modifier = modifier) {
+        Text("差异显著性（越大越显著，方向见下方指标明细）",
+            style = MaterialTheme.typography.labelMedium)
+        val gridColor = MaterialTheme.colorScheme.outlineVariant
+        val dataColor = MaterialTheme.colorScheme.primary
+        Canvas(modifier = Modifier.fillMaxWidth().height(240.dp)) {
+            val center = Offset(size.width / 2, size.height / 2)
+            val radius = min(size.width, size.height) / 2 - 40.dp.toPx()
+            val n = dims.size
+            val angleStep = 2 * PI / n
+
+            // 网格（3 层同心多边形）
+            for (ring in 1..3) {
+                val r = radius * ring / 3.0
+                val path = Path()
+                for (i in 0 until n) {
+                    val angle = -PI / 2 + i * angleStep
+                    val p = Offset(center.x + (r * cos(angle)).toFloat(),
+                        center.y + (r * sin(angle)).toFloat())
+                    if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
+                }
+                path.close()
+                drawPath(path, gridColor, style = Stroke(width = 1.dp.toPx()))
+            }
+
+            // 轴线
+            for (i in 0 until n) {
+                val angle = -PI / 2 + i * angleStep
+                drawLine(gridColor, center,
+                    Offset(center.x + (radius * cos(angle)).toFloat(),
+                        center.y + (radius * sin(angle)).toFloat()),
+                    strokeWidth = 1.dp.toPx())
+            }
+
+            // 数据多边形
+            val path = Path()
+            dimValues.forEachIndexed { i, v ->
+                val angle = -PI / 2 + i * angleStep
+                val rr = radius * v
+                val p = Offset(center.x + (rr * cos(angle)).toFloat(),
+                    center.y + (rr * sin(angle)).toFloat())
+                if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
+            }
+            path.close()
+            drawPath(path, dataColor.copy(alpha = 0.4f))
+            drawPath(path, dataColor, style = Stroke(width = 2.dp.toPx()))
+        }
+
+        // 图例（顶点维度名 + 数值）
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly
+        ) {
+            labels.forEachIndexed { i, label ->
+                Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
+                    Text(label, style = MaterialTheme.typography.bodySmall)
+                    Text("%.2f".format(dimValues[i]), style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun WaveformChart(
+    data: FloatArray,
+    modifier: Modifier = Modifier,
+    color: Color = Color(0xFF1E88E5)
+) {
+    Canvas(modifier = modifier) {
+        if (data.isEmpty()) return@Canvas
+        val minV = data.minOrNull() ?: 0f
+        val maxV = data.maxOrNull() ?: 1f
+        val range = maxOf(maxV - minV, 1e-6f)
+        val stepX = size.width / data.size
+        val path = Path()
+        for (i in data.indices) {
+            val x = i * stepX
+            val y = size.height - ((data[i] - minV) / range) * size.height
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        drawPath(path, color, style = Stroke(width = 1.5.dp.toPx()))
+    }
+}
+
+@Composable
+fun SpectrumChart(
+    data: FloatArray,
+    modifier: Modifier = Modifier,
+    color: Color = Color(0xFFE53935)
+) {
+    Canvas(modifier = modifier) {
+        if (data.isEmpty()) return@Canvas
+        val maxV = data.maxOrNull() ?: 1f
+        val stepX = size.width / data.size
+        for (i in data.indices) {
+            val x = i * stepX
+            val h = (data[i] / maxOf(maxV, 1e-6f)) * size.height
+            drawLine(color, Offset(x, size.height), Offset(x, size.height - h),
+                strokeWidth = max(stepX, 1f))
+        }
+    }
+}
+
+@Composable
+fun ComparisonResultView(results: List<ComparisonResult>) {
+    val good = goodColor()
+    Column {
+        results.forEach { r ->
+            Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                Column(Modifier.padding(12.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "${dimensionName(r.dimension)} · ${metricName(r.metric)}",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(unitOf(r.metric), style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    // 胜负：明确方向（相对谁），并用 ✓/✗ + 绿/error 色表达，不再用「红」表示差
+                    val (betterText, color) = when {
+                        r.better == true -> "试驾车更优" to good
+                        r.better == false -> "基准车更优" to MaterialTheme.colorScheme.error
+                        else -> "两车相当" to MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    val sigText = if (r.significant) "差异显著" else "差异不明显"
+                    // 数值按量级分级精度（振动/能量不再 %.3f 冗余）
+                    val deltaStr = formatMetric(r.delta, r.metric)
+                    val baseStr = formatMetric(r.base, r.metric)
+                    val trialStr = formatMetric(r.trial, r.metric)
+                    Text(
+                        "$betterText · Δ $deltaStr ${unitOf(r.metric)}",
+                        color = color,
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                    Text(
+                        "基准 $baseStr → 试驾 $trialStr（$sigText）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 按指标量级分级格式化，避免无效精度 */
+private fun formatMetric(v: Float, metric: String): String = when (metric) {
+    "rms_vertical", "pp_vertical" -> "%.2f".format(v)
+    "bandE12", "bandE1015" -> "%.1f".format(v)
+    "spl_dba" -> "%.1f".format(v)
+    "t4080" -> "%.2f".format(v)
+    else -> "%.2f".format(v)
+}
+
+/**
+ * 沿距离特征分布图：横轴为里程（米），纵轴为特征值。
+ * 基准（蓝）+ 试驾（红）两条曲线叠加，4 项核心指标各自一张小图。
+ *
+ * 支持十字光标：点击/拖拽任意一张子图移动光标，4 张子图横向同步，
+ * 光标处显示该里程下 base/trial 的读数；光标里程通过 onCursorChange 上抛，
+ * 供外部（地图）按里程定位位置点。
+ */
+@Composable
+fun DistanceProfileChart(
+    points: List<ProfileJson.ProfilePoint>,
+    modifier: Modifier = Modifier,
+    onCursorChange: ((Double?) -> Unit)? = null
+) {
+    if (points.isEmpty()) {
+        Text("无分窗数据", style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        return
+    }
+
+    val baseColor = baseColor()
+    val trialColor = trialColor()
+    val axisColor = axisColor()
+
+    // 光标所在里程（null = 未激活）；4 张子图共享
+    var cursorMeter by remember(points) { mutableStateOf<Double?>(null) }
+
+    // 4 项指标：标题 + 单位 + 取值函数
+    val specs = listOf(
+        MetricSpec("垂向RMS", "m/s²", { it.baseRms }, { it.trialRms }),
+        MetricSpec("冲击峰峰值", "m/s²", { it.basePp }, { it.trialPp }),
+        MetricSpec("簧上能量 1–2Hz", "(m/s²)²", { it.baseE12 }, { it.trialE12 }),
+        MetricSpec("簧下能量 10–15Hz", "(m/s²)²", { it.baseE1015 }, { it.trialE1015 })
+    )
+
+    // 光标处的采样点（吸附到最近窗口）
+    val cursorPoint = cursorMeter?.let { m ->
+        points.minByOrNull { kotlin.math.abs(it.meter - m) }
+    }
+
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // 图例只显示一次（顶部）
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            LegendRow(baseColor, "基准")
+            LegendRow(trialColor, "试驾")
+        }
+        specs.forEach { spec ->
+            Column {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(spec.name, style = MaterialTheme.typography.labelMedium)
+                    Text(spec.unit, style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Spacer(Modifier.height(2.dp))
+                SingleMetricProfile(
+                    points, spec.baseOf, spec.trialOf,
+                    baseColor, trialColor, axisColor,
+                    cursorMeter = cursorMeter,
+                    onCursorDrag = { m ->
+                        cursorMeter = m
+                        onCursorChange?.invoke(m)
+                    }
+                )
+            }
+        }
+
+        // 光标读数面板（当光标激活时显示）
+        if (cursorPoint != null && cursorMeter != null) {
+            CursorReadoutPanel(cursorPoint, specs, baseColor, trialColor, cursorMeter!!)
+        }
+    }
+}
+
+/** 指标规格（供读数面板复用） */
+private data class MetricSpec(
+    val name: String,
+    val unit: String,
+    val baseOf: (ProfileJson.ProfilePoint) -> Float,
+    val trialOf: (ProfileJson.ProfilePoint) -> Float
+)
+
+/** 光标读数面板：显示当前里程下 base/trial 的 4 项读数 */
+@Composable
+private fun CursorReadoutPanel(
+    p: ProfileJson.ProfilePoint,
+    specs: List<MetricSpec>,
+    baseColor: Color,
+    trialColor: Color,
+    cursorMeter: Double
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Text(
+                "光标 @ %.0f m".format(cursorMeter),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(Modifier.height(6.dp))
+            specs.forEach { spec ->
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(spec.name, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("基准 ${"%.2f".format(spec.baseOf(p))}",
+                            style = MaterialTheme.typography.bodySmall, color = baseColor)
+                        Text("试驾 ${"%.2f".format(spec.trialOf(p))}",
+                            style = MaterialTheme.typography.bodySmall, color = trialColor)
+                    }
+                }
+                Spacer(Modifier.height(2.dp))
+            }
+        }
+    }
+}
+
+/** 图例：色块 + 文字 */
+@Composable
+private fun LegendRow(color: Color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(8.dp).background(color, androidx.compose.foundation.shape.RoundedCornerShape(2.dp)))
+        Spacer(Modifier.width(4.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** 单个指标的距离折线（base + trial 双曲线）+ 十字光标 */
+@Composable
+private fun SingleMetricProfile(
+    points: List<ProfileJson.ProfilePoint>,
+    baseOf: (ProfileJson.ProfilePoint) -> Float,
+    trialOf: (ProfileJson.ProfilePoint) -> Float,
+    baseColor: Color,
+    trialColor: Color,
+    axisColor: Color,
+    cursorMeter: Double?,
+    onCursorDrag: (Double) -> Unit
+) {
+    val baseVals = points.map { baseOf(it) }
+    val trialVals = points.map { trialOf(it) }
+    val allVals = baseVals + trialVals
+    val minV = allVals.minOrNull() ?: 0f
+    val maxV = allVals.maxOrNull() ?: 1f
+    val range = maxOf(maxV - minV, 1e-6f)
+    val minMeter = points.first().meter
+    val maxMeter = points.last().meter
+    val meterSpan = maxOf(maxMeter - minMeter, 1e-6)
+
+    // 记录画布实际宽度（像素），供手势坐标反解里程
+    var canvasWidthPx by remember { mutableStateOf(0f) }
+    // 光标竖线颜色（DrawScope 内不可调 MaterialTheme，预先取出）
+    val cursorColor = MaterialTheme.colorScheme.primary
+
+    Canvas(
+        Modifier
+            .fillMaxWidth()
+            .height(100.dp)
+            .onSizeChanged { canvasWidthPx = it.width.toFloat() }
+            .pointerInput(points, minMeter, meterSpan, canvasWidthPx) {
+                val padPx = 8.dp.toPx()
+                fun meterAt(xPx: Float): Double {
+                    if (canvasWidthPx <= 0f) return minMeter
+                    val usable = (canvasWidthPx - 2 * padPx).coerceAtLeast(1f)
+                    val ratio = ((xPx - padPx) / usable).coerceIn(0f, 1f)
+                    val raw = minMeter + ratio * meterSpan
+                    return points.minByOrNull { kotlin.math.abs(it.meter - raw) }?.meter ?: minMeter
+                }
+                detectTapGestures { offset -> onCursorDrag(meterAt(offset.x)) }
+                detectDragGestures(
+                    onDragStart = { offset -> onCursorDrag(meterAt(offset.x)) },
+                    onDrag = { change, _ ->
+                        change.consume()
+                        onCursorDrag(meterAt(change.position.x))
+                    }
+                )
+            }
+    ) {
+        val pad = 8.dp.toPx()
+        val w = size.width
+        val h = size.height
+
+        fun xOf(meter: Double) = pad + ((meter - minMeter) / meterSpan * (w - 2 * pad)).toFloat()
+        fun yOf(v: Float) = h - pad - ((v - minV) / range * (h - 2 * pad)).toFloat()
+
+        // 基线（横轴）
+        drawLine(axisColor, Offset(pad, h - pad), Offset(w - pad, h - pad), strokeWidth = 1.dp.toPx())
+
+        // base 曲线
+        if (points.size >= 2) {
+            val path = Path()
+            points.forEachIndexed { i, p ->
+                val x = xOf(p.meter); val y = yOf(baseOf(p))
+                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            drawPath(path, baseColor, style = Stroke(width = 2.dp.toPx()))
+        }
+        // trial 曲线
+        if (points.size >= 2) {
+            val path = Path()
+            points.forEachIndexed { i, p ->
+                val x = xOf(p.meter); val y = yOf(trialOf(p))
+                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            drawPath(path, trialColor, style = Stroke(width = 2.dp.toPx()))
+        }
+
+        // 十字光标（竖线 + 两曲线上交点高亮）
+        cursorMeter?.let { m ->
+            val x = xOf(m)
+            drawLine(cursorColor.copy(alpha = 0.5f), Offset(x, pad), Offset(x, h - pad),
+                strokeWidth = 1.dp.toPx())
+            val bp = points.minByOrNull { kotlin.math.abs(it.meter - m) }
+            if (bp != null) {
+                drawCircle(baseColor, radius = 4.dp.toPx(), center = Offset(x, yOf(baseOf(bp))))
+                drawCircle(trialColor, radius = 4.dp.toPx(), center = Offset(x, yOf(trialOf(bp))))
+            }
+        }
+    }
+
+    // 横轴标注（起止里程）
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text("%.0f m".format(minMeter), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("%.0f m".format(maxMeter), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+private fun unitOf(metric: String): String = when (metric) {
+    "rms_vertical" -> "m/s²"
+    "pp_vertical" -> "m/s²"
+    "bandE12" -> "(m/s²)²"
+    "bandE1015" -> "(m/s²)²"
+    "spl_dba" -> "dB"
+    "t4080" -> "s"
+    else -> ""
+}
+
+private fun dimensionName(d: com.keilz.testdrive.data.Dimension) = when (d) {
+    com.keilz.testdrive.data.Dimension.FILTER -> "滤震"
+    com.keilz.testdrive.data.Dimension.NVH -> "NVH"
+    com.keilz.testdrive.data.Dimension.ACCEL -> "加速"
+}
+
+private fun metricName(m: String) = when (m) {
+    "rms_vertical" -> "稳态RMS"
+    "pp_vertical" -> "冲击峰峰值"
+    "bandE12" -> "簧上能量"
+    "bandE1015" -> "簧下能量"
+    "spl_dba" -> "声压级"
+    "t4080" -> "40→80耗时"
+    else -> m
+}
+
+/** 轨迹点（相对坐标，米）——航位推算轨迹用 */
+data class TrackPoint(val x: Float, val y: Float)
+
+/**
+ * 通用轨迹路径图：接受相对坐标点列表，等比缩放到画布。
+ * 用于航位推算轨迹（室内无 GPS）和 GPS 轨迹（转相对坐标后）。
+ */
+@Composable
+fun TrackTrajectoryView(
+    points: List<TrackPoint>,
+    modifier: Modifier = Modifier,
+    color: Color = Color(0xFF1E88E5),
+    height: androidx.compose.ui.unit.Dp = 160.dp
+) {
+    // 空态：无轨迹点
+    if (points.isEmpty()) {
+        Box(
+            Modifier.fillMaxWidth().height(height),
+            contentAlignment = androidx.compose.ui.Alignment.Center
+        ) {
+            Text("无轨迹（室内无 GPS 且未移动）", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        return
+    }
+    // 空态：所有点重合（位移为 0，手机静止或航位推算未产生位移）
+    val minX = points.minOf { it.x }; val maxX = points.maxOf { it.x }
+    val minY = points.minOf { it.y }; val maxY = points.maxOf { it.y }
+    if (maxX - minX < 1e-3f && maxY - minY < 1e-3f) {
+        Box(
+            Modifier.fillMaxWidth().height(height),
+            contentAlignment = androidx.compose.ui.Alignment.Center
+        ) {
+            Text("无位移（手机未移动，或室内无 GPS）", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        return
+    }
+    Canvas(Modifier.fillMaxWidth().height(height)) {
+        if (points.size < 2) return@Canvas
+        val spanX = maxOf(maxX - minX, 1e-3f)
+        val spanY = maxOf(maxY - minY, 1e-3f)
+
+        val pad = 12.dp.toPx()
+        val scale = min((size.width - 2 * pad) / spanX, (size.height - 2 * pad) / spanY)
+        val offX = (size.width - spanX * scale) / 2
+        val offY = (size.height - spanY * scale) / 2
+
+        fun toXY(p: TrackPoint) = Offset(
+            offX + (p.x - minX) * scale,
+            offY + (maxY - p.y) * scale // y 轴反转
+        )
+
+        val path = Path()
+        points.forEachIndexed { i, p ->
+            val xy = toXY(p)
+            if (i == 0) path.moveTo(xy.x, xy.y) else path.lineTo(xy.x, xy.y)
+        }
+        drawPath(path, color, style = Stroke(width = 2.dp.toPx()))
+
+        drawCircle(Color(0xFF43A047), radius = 4.dp.toPx(), center = toXY(points.first()))
+        drawCircle(Color(0xFFE53935), radius = 4.dp.toPx(), center = toXY(points.last()))
+    }
+}
+
+/**
+ * 轨迹路径图：把 GPS 轨迹点画成 2D 路径（等距经纬度投影）。
+ * 室内无 GPS 时 points 为空，显示提示。
+ */
+@Composable
+fun TrajectoryView(
+    points: List<GpsFix>,
+    modifier: Modifier = Modifier,
+    color: Color = Color(0xFF1E88E5)
+) {
+    Column(modifier = modifier) {
+        if (points.isEmpty()) {
+            Box(
+                Modifier.fillMaxWidth().height(180.dp),
+                contentAlignment = androidx.compose.ui.Alignment.Center
+            ) {
+                Text("无轨迹数据（室内无 GPS，请到室外录制）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            return@Column
+        }
+        Canvas(Modifier.fillMaxWidth().height(180.dp)) {
+            if (points.size < 2) return@Canvas
+            val lats = points.map { it.lat }
+            val lons = points.map { it.lon }
+            val minLat = lats.min(); val maxLat = lats.max()
+            val minLon = lons.min(); val maxLon = lons.max()
+            val latSpan = maxOf(maxLat - minLat, 1e-7)
+            val lonSpan = maxOf(maxLon - minLon, 1e-7)
+
+            val pad = 16.dp.toPx()
+            val scaleX = (size.width - 2 * pad) / lonSpan
+            val scaleY = (size.height - 2 * pad) / latSpan
+            val scale = min(scaleX, scaleY)
+            val drawW = lonSpan * scale
+            val drawH = latSpan * scale
+            val offX = (size.width - drawW) / 2
+            val offY = (size.height - drawH) / 2
+
+            fun toXY(fix: GpsFix): Offset = Offset(
+                (offX + (fix.lon - minLon) * scale).toFloat(),
+                (offY + (maxLat - fix.lat) * scale).toFloat()
+            )
+
+            val path = Path()
+            points.forEachIndexed { i, p ->
+                val xy = toXY(p)
+                if (i == 0) path.moveTo(xy.x, xy.y) else path.lineTo(xy.x, xy.y)
+            }
+            drawPath(path, color, style = Stroke(width = 2.dp.toPx()))
+
+            drawCircle(Color(0xFF43A047), radius = 5.dp.toPx(), center = toXY(points.first()))
+            drawCircle(Color(0xFFE53935), radius = 5.dp.toPx(), center = toXY(points.last()))
+        }
+    }
+}

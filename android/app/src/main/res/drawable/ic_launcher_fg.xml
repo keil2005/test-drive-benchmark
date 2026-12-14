@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  试驾对比 App 图标前景（自适应图标 108x108，安全区约中间 66x66）。
+  意象：仪表盘（速度表盘）+ 双车对比箭头（基准蓝 / 试驾橙）+ 底部道路。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 仪表盘外环（刻度盘） -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4"
+        android:pathData="M54,34 A20,20 0 1 1 54,74 A20,20 0 1 1 54,34 Z" />
+
+    <!-- 表盘刻度（三根主刻度，用短线段模拟） -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M54,31 L54,38" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFB26A00"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M39,44 L44,47" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFB26A00"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M69,44 L64,47" />
+
+    <!-- 速度指针 -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M54,54 L63,41" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,54 m-3,0 a3,3 0 1 1 6,0 a3,3 0 1 1 -6,0" />
+
+    <!-- 双车对比箭头（左：基准蓝，右：试驾橙），置于表盘下方 -->
+    <path
+        android:fillColor="#64B5F6"
+        android:pathData="M32,74 L42,66 L38,66 L38,58 L34,58 L34,66 L30,66 Z" />
+    <path
+        android:fillColor="#FF8A65"
+        android:pathData="M76,74 L66,66 L70,66 L70,58 L74,58 L74,66 L78,66 Z" />
+
+    <!-- 底部道路（三段虚线，表达"路段"） -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M34,84 L46,84" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M54,84 L66,84" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#B26A00"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M74,84 L78,84" />
+</vector>
