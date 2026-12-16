@@ -31,6 +31,8 @@ data class UiState(
     val routes: List<RouteEntity> = emptyList(),
     val comparisons: List<ComparisonEntity> = emptyList(),
     val sessions: List<SessionEntity> = emptyList(),
+    val tags: List<TagEntity> = emptyList(),
+    val sessionTags: Map<Long, List<TagEntity>> = emptyMap(),  // sessionId -> 附加 tag 列表
     val activeRecording: ActiveRecording? = null,
     val currentSegmentType: String = "STEADY",
     val calibrationDone: Boolean = false,
@@ -61,7 +63,9 @@ class TestDriveViewModel(app: Application) : AndroidViewModel(app) {
             val routes = dao.getAllRoutes()
             val comparisons = dao.getAllComparisons()
             val sessions = dao.getAllSessions()
-            _state.update { it.copy(routes = routes, comparisons = comparisons, sessions = sessions) }
+            val tags = dao.getAllTags()
+            val sessionTags = loadSessionTags(sessions)
+            _state.update { it.copy(routes = routes, comparisons = comparisons, sessions = sessions, tags = tags, sessionTags = sessionTags) }
         }
     }
 
@@ -69,7 +73,19 @@ class TestDriveViewModel(app: Application) : AndroidViewModel(app) {
         val routes = dao.getAllRoutes()
         val comparisons = dao.getAllComparisons()
         val sessions = dao.getAllSessions()
-        _state.update { it.copy(routes = routes, comparisons = comparisons, sessions = sessions) }
+        val tags = dao.getAllTags()
+        val sessionTags = loadSessionTags(sessions)
+        _state.update { it.copy(routes = routes, comparisons = comparisons, sessions = sessions, tags = tags, sessionTags = sessionTags) }
+    }
+
+    /** 批量加载所有会话的附加 tag（sessionId -> tag 列表），避免每条单独查 */
+    private suspend fun loadSessionTags(sessions: List<SessionEntity>): Map<Long, List<TagEntity>> {
+        val map = mutableMapOf<Long, List<TagEntity>>()
+        for (s in sessions) {
+            val ts = dao.getTagsForSession(s.sessionId)
+            if (ts.isNotEmpty()) map[s.sessionId] = ts
+        }
+        return map
     }
 
     /**
@@ -173,6 +189,31 @@ class TestDriveViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 批量对比：多对 (base, trial) 一起入队，轮询等待全部完成 */
+    fun processBatch(pairs: List<Pair<Long, Long>>, enqueue: (Long, Long) -> Unit) {
+        if (pairs.isEmpty()) return
+        _state.update { it.copy(phase = SessionPhase.PROCESSING) }
+        pairs.forEach { (b, t) -> enqueue(b, t) }
+        viewModelScope.launch {
+            var done = false
+            repeat(480) { // 最多等 240 秒
+                val comparisons = dao.getAllComparisons()
+                // 所有配对都有结果即视为完成
+                if (pairs.all { (b, t) -> comparisons.any { it.baseSessionId == b && it.trialSessionId == t } }) {
+                    done = true
+                    reloadLists()
+                    _state.update { it.copy(phase = SessionPhase.IDLE, message = "对比完成（${pairs.size} 组）") }
+                    return@launch
+                }
+                kotlinx.coroutines.delay(500)
+            }
+            if (!done) {
+                _state.update { it.copy(phase = SessionPhase.IDLE, message = "部分仍在后台计算，稍后下拉刷新即可查看结果") }
+                reloadLists()
+            }
+        }
+    }
+
     /**
      * 删除一个会话（记录管理）：
      * 1. 级联删除 DB 中关联的 metric / comparison（引用该 session）
@@ -185,6 +226,7 @@ class TestDriveViewModel(app: Application) : AndroidViewModel(app) {
             // 1. 级联删除关联数据
             dao.deleteMetricsBySession(sessionId)
             dao.deleteComparisonsBySession(sessionId)
+            dao.deleteSessionTagsBySession(sessionId)
             // 2. 删除 session + route
             dao.deleteSession(sessionId)
             dao.deleteSegmentsByRoute(session.routeId)
@@ -212,6 +254,56 @@ class TestDriveViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val session = dao.getSession(sessionId) ?: return@launch
             dao.updateSession(session.copy(note = note))
+            reloadLists()
+        }
+    }
+
+    /** 更新驾驶记录的车型（主 tag） */
+    fun updateSessionVehicle(sessionId: Long, vehicle: String) {
+        viewModelScope.launch {
+            val session = dao.getSession(sessionId) ?: return@launch
+            val v = vehicle.trim()
+            dao.updateSession(session.copy(vehicle = v))
+            // 主 tag 同步进标签库（若不存在则创建）
+            if (v.isNotEmpty() && dao.getTagByName(v) == null) {
+                dao.insertTag(TagEntity(name = v))
+            }
+            reloadLists()
+        }
+    }
+
+    /** 更新驾驶记录的附加 tag 列表（整组替换） */
+    fun updateSessionTags(sessionId: Long, tagIds: List<Long>) {
+        viewModelScope.launch {
+            dao.deleteSessionTagsBySession(sessionId)
+            tagIds.forEach { tid ->
+                dao.insertSessionTag(SessionTagEntity(sessionId = sessionId, tagId = tid))
+            }
+            reloadLists()
+        }
+    }
+
+    /** 新建标签（返回新 tagId，供 UI 直接选中） */
+    fun createTag(name: String, onCreated: (Long) -> Unit = {}) {
+        val n = name.trim()
+        if (n.isEmpty()) return
+        viewModelScope.launch {
+            val existing = dao.getTagByName(n)
+            if (existing != null) {
+                onCreated(existing.tagId)
+            } else {
+                val id = dao.insertTag(TagEntity(name = n))
+                onCreated(id)
+            }
+            reloadLists()
+        }
+    }
+
+    /** 删除标签（同时解除所有关联） */
+    fun deleteTag(tagId: Long) {
+        viewModelScope.launch {
+            dao.deleteSessionTagsByTag(tagId)
+            dao.deleteTag(tagId)
             reloadLists()
         }
     }

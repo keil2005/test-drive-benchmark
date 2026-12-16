@@ -146,6 +146,8 @@ fun MapTrajectoryViewDual(
     modifier: Modifier = Modifier,
     baseColor: Color = Color(0xFF1E88E5),
     trialColor: Color = Color(0xFFE53935),
+    baseLabel: String = "基准",
+    trialLabel: String = "试驾",
     cursorPoint: GeoPoint? = null,
     height: androidx.compose.ui.unit.Dp = 220.dp
 ) {
@@ -203,7 +205,7 @@ fun MapTrajectoryViewDual(
                     })
                     overlays.add(Marker(this).apply {
                         position = basePts.first(); setDefaultIcon()
-                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM); title = "基准起点"
+                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM); title = "$baseLabel 起点"
                     })
                 }
                 if (trialPts.size >= 2) {
@@ -212,7 +214,7 @@ fun MapTrajectoryViewDual(
                     })
                     overlays.add(Marker(this).apply {
                         position = trialPts.first(); setDefaultIcon()
-                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM); title = "试驾起点"
+                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM); title = "$trialLabel 起点"
                     })
                 }
                 // 光标位置点（若已有）

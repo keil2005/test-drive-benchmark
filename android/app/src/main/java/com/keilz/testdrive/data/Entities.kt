@@ -34,7 +34,8 @@ data class SessionEntity(
     val pcmFile: String,           // 音频 PCM 文件路径
     val gpsFile: String,           // GPS 轨迹文件路径
     val trackFile: String = "",    // 航位推算轨迹文件路径（室内无 GPS 时用）
-    val note: String = ""          // 用户备注（驾驶记录说明）
+    val note: String = "",         // 用户备注（驾驶记录说明）
+    val vehicle: String = ""       // 车型（胶囊标签，如"理想one""小米N90"）
 )
 
 /** 指标 */
@@ -68,4 +69,24 @@ data class ComparisonEntity(
     val profileJson: String = "",  // 沿距离分窗特征序列 JSON（见 ProfileJson）
     val noiseSpectrumJson: String = "", // 1/3 倍频程噪声频谱 JSON（见 NoiseSpectrumJson）
     val createdAt: Long
+)
+
+/** 标签（可自由创建/删除，全局复用，如车型/驾驶员/路况/天气） */
+@Entity(
+    tableName = "tags",
+    indices = [androidx.room.Index(value = ["name"], unique = true)]
+)
+data class TagEntity(
+    @PrimaryKey(autoGenerate = true) val tagId: Long = 0,
+    val name: String
+)
+
+/** 会话-标签关联（多对多；主 tag 存 sessions.vehicle，其余 tag 存这里） */
+@Entity(
+    tableName = "session_tags",
+    primaryKeys = ["sessionId", "tagId"]
+)
+data class SessionTagEntity(
+    val sessionId: Long,
+    val tagId: Long
 )

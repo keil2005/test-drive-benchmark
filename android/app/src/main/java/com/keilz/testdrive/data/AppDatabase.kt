@@ -9,8 +9,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [RouteEntity::class, SegmentEntity::class, SessionEntity::class,
-        MetricEntity::class, ComparisonEntity::class],
-    version = 6,
+        MetricEntity::class, ComparisonEntity::class, TagEntity::class, SessionTagEntity::class],
+    version = 8,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -105,6 +105,46 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v6 -> v7：sessions 表新增 vehicle（车型胶囊标签）。
+         * 旧 session 无该字段，补默认空字符串，保留全部数据。
+         */
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sessions ADD COLUMN vehicle TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        /**
+         * v7 -> v8：新增 tags（标签库）+ session_tags（会话-附加标签关联）两张表。
+         * 并把已有 sessions.vehicle 非空值迁入 tags 表（作为主 tag，唯一去重）。
+         * sessions.vehicle 字段保留，作为「主 tag」的冗余副本，避免大改配对逻辑。
+         */
+        private val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS tags (
+                        tagId INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        name TEXT NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_tags_name ON tags (name)")
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS session_tags (
+                        sessionId INTEGER NOT NULL,
+                        tagId INTEGER NOT NULL,
+                        PRIMARY KEY (sessionId, tagId)
+                    )
+                """.trimIndent())
+                // 把已有 vehicle 值（非空）去重后插入 tags 表
+                db.execSQL("""
+                    INSERT INTO tags (name)
+                    SELECT DISTINCT vehicle FROM sessions
+                    WHERE vehicle IS NOT NULL AND trim(vehicle) <> ''
+                """.trimIndent())
+            }
+        }
+
         fun get(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -112,7 +152,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "testdrive.db"
                 )
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                 .build().also { INSTANCE = it }
             }
         }

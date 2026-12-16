@@ -15,8 +15,8 @@ import kotlin.math.sqrt
 
 /**
  * 离线处理管线（M4，WorkManager）。
- * 路段级比对：基准车与试驾车的 GPS 轨迹按固定里程（SEGMENT_METERS）等分，
- * 按序号对齐路段，每个匹配路段单独切 IMU 算特征 + 评分，落库一条 ComparisonEntity。
+ * 两车 GPS 轨迹做方向感知的空间匹配，切出重叠路段；所有匹配路段按里程加权
+ * 聚合成整体特征，落库**一条** ComparisonEntity（一次对比 = 一对车 = 一张报告卡）。
  */
 class ProcessingWorker(
     context: Context,
@@ -65,42 +65,98 @@ class ProcessingWorker(
             val noiseSpectrumJson = buildNoiseSpectrum(File(base.pcmFile), File(trial.pcmFile))
             android.util.Log.i("ProcessingWorker", "噪声频谱完成 耗时${System.currentTimeMillis() - t1}ms")
 
-            // 3. 逐匹配路段切 IMU 算特征 + 评分 + 落库
+            // 3. 逐匹配路段切 IMU 算特征，再按里程加权聚合成整体，落单条 ComparisonEntity
+            //    （一次对比 = 一对车 = 一张报告卡，多路段合并，避免数据碎片化）
             val now = System.currentTimeMillis()
+            val allBasePoints = mutableListOf<GpsFix>()
+            val allTrialPoints = mutableListOf<GpsFix>()
+            val profilePoints = mutableListOf<ProfileJson.ProfilePoint>()
+            // 路段级特征累积器（按里程加权，base 与 trial 各自独立累积）
+            var totalMeters = 0.0
+            var baseSumRms2 = 0.0        // base 加权 RMS²
+            var trialSumRms2 = 0.0       // trial 加权 RMS²
+            var baseMaxPp = 0f
+            var trialMaxPp = 0f
+            var baseSumE12 = 0.0
+            var trialSumE12 = 0.0
+            var baseSumE1015 = 0.0
+            var trialSumE1015 = 0.0
+            var profileMeterOffset = 0.0
+
             for ((i, seg) in matched.withIndex()) {
                 android.util.Log.i("ProcessingWorker", "路段$i 开始切特征 baseNs=[${seg.baseStartNs},${seg.baseEndNs}] trialNs=[${seg.trialStartNs},${seg.trialEndNs}]")
-                // 切该路段的 IMU 数据（按各自轨迹的 tNs 范围）
-                val bF = extractSegmentFeatures(baseAccel, baseGyro, seg.baseStartNs, seg.baseEndNs,
-                    baseSpl)
-                val tF = extractSegmentFeatures(trialAccel, trialGyro, seg.trialStartNs, seg.trialEndNs,
-                    trialSpl)
-                android.util.Log.i("ProcessingWorker", "路段$i 特征提取完成")
+                val segMeters = seg.endMeter - seg.startMeter
+                val bF = extractSegmentFeatures(baseAccel, baseGyro, seg.baseStartNs, seg.baseEndNs, baseSpl)
+                val tF = extractSegmentFeatures(trialAccel, trialGyro, seg.trialStartNs, seg.trialEndNs, trialSpl)
 
-                // 评分（该路段的多指标）
-                val results = scoreFeatures(bF, tF)
+                // 累积轨迹点（按序拼接所有匹配路段）
+                allBasePoints.addAll(seg.basePoints)
+                allTrialPoints.addAll(seg.trialPoints)
 
-                // 路段轨迹经纬度 JSON（各自的真实路径片段）
-                val baseTrackJson = SegmentTrack.serialize(seg.basePoints)
-                val trialTrackJson = SegmentTrack.serialize(seg.trialPoints)
+                // 里程加权聚合特征（权重 = 路段里程，两车独立）
+                val w = segMeters.coerceAtLeast(0.0)
+                totalMeters += w
+                baseSumRms2 += w * bF.rmsVertical * bF.rmsVertical
+                trialSumRms2 += w * tF.rmsVertical * tF.rmsVertical
+                if (bF.ppVertical > baseMaxPp) baseMaxPp = bF.ppVertical
+                if (tF.ppVertical > trialMaxPp) trialMaxPp = tF.ppVertical
+                baseSumE12 += w * bF.bandE12
+                trialSumE12 += w * tF.bandE12
+                baseSumE1015 += w * bF.bandE1015
+                trialSumE1015 += w * tF.bandE1015
 
-                // 沿距离分窗特征序列（数据沿路段的分布）
-                val profileJson = buildProfile(seg, baseAccel, baseGyro, trialAccel, trialGyro)
-
-                runBlocking {
-                    dao.insertComparison(ComparisonEntity(
-                        baseSessionId = baseSessionId,
-                        trialSessionId = trialSessionId,
-                        segmentIndex = i,
-                        startMeter = seg.startMeter,
-                        endMeter = seg.endMeter,
-                        resultsJson = ResultsJson.serialize(results),
-                        baseTrackJson = baseTrackJson,
-                        trialTrackJson = trialTrackJson,
-                        profileJson = profileJson,
-                        noiseSpectrumJson = noiseSpectrumJson,
-                        createdAt = now
-                    ))
+                // 沿距离剖面：按段内里程偏移累加，拼成整条（跨越多个路段）
+                val segProfile = buildProfile(seg, baseAccel, baseGyro, trialAccel, trialGyro)
+                if (segProfile.isNotBlank()) {
+                    val parsed = ProfileJson.parse(segProfile)
+                    for (p in parsed) {
+                        profilePoints.add(p.copy(meter = p.meter + profileMeterOffset))
+                    }
+                    profileMeterOffset += segMeters
                 }
+
+                android.util.Log.i("ProcessingWorker", "路段$i 特征提取完成（里程=%.1fm）".format(segMeters))
+            }
+
+            // 聚合出整体 FeatureSet（base 与 trial 各自独立：rms 加权均方根，band 加权均值，pp 取全程最大）
+            val aggB = FeatureSet("",
+                rmsVertical = if (totalMeters > 0) sqrt(baseSumRms2 / totalMeters).toFloat() else 0f,
+                ppVertical = baseMaxPp,
+                bandE12 = if (totalMeters > 0) (baseSumE12 / totalMeters).toFloat() else 0f,
+                bandE1015 = if (totalMeters > 0) (baseSumE1015 / totalMeters).toFloat() else 0f,
+                splDbA = baseSpl,
+                vibSpectrum3Axis = FloatArray(0),
+                t4080 = -1f)
+            val aggT = FeatureSet("",
+                rmsVertical = if (totalMeters > 0) sqrt(trialSumRms2 / totalMeters).toFloat() else 0f,
+                ppVertical = trialMaxPp,
+                bandE12 = if (totalMeters > 0) (trialSumE12 / totalMeters).toFloat() else 0f,
+                bandE1015 = if (totalMeters > 0) (trialSumE1015 / totalMeters).toFloat() else 0f,
+                splDbA = trialSpl,
+                vibSpectrum3Axis = FloatArray(0),
+                t4080 = -1f)
+
+            // 整体评分
+            val results = scoreFeatures(aggB, aggT)
+            val baseTrackJson = SegmentTrack.serialize(allBasePoints)
+            val trialTrackJson = SegmentTrack.serialize(allTrialPoints)
+            val profileJson = ProfileJson.serialize(profilePoints)
+
+            android.util.Log.i("ProcessingWorker", "聚合完成：${matched.size} 路段 -> 1 条对比，总里程=%.1fm".format(totalMeters))
+            runBlocking {
+                dao.insertComparison(ComparisonEntity(
+                    baseSessionId = baseSessionId,
+                    trialSessionId = trialSessionId,
+                    segmentIndex = 0,
+                    startMeter = 0.0,
+                    endMeter = totalMeters,
+                    resultsJson = ResultsJson.serialize(results),
+                    baseTrackJson = baseTrackJson,
+                    trialTrackJson = trialTrackJson,
+                    profileJson = profileJson,
+                    noiseSpectrumJson = noiseSpectrumJson,
+                    createdAt = now
+                ))
             }
 
             // 5. 更新会话状态
@@ -184,17 +240,19 @@ class ProcessingWorker(
     )
 
     /**
-     * 空间位置匹配路段（连续区间聚类）。
+     * 方向感知的路段匹配（GPS 空间 + 行驶方向双条件）。
      *
-     * 试驾路线通常不长，且与基准路线在空间上重叠。这里不按固定距离切段，而是：
-     * 1. 以较短轨迹（参照方）为准，逐点计算其到较长轨迹的最近距离 gap[i]；
-     * 2. 将连续 gap ≤ MATCH_GAP_METERS 的点聚合成"连续匹配区间"（分叉/掉头/偏离处自然断开）；
-     * 3. 每个连续匹配区间，用首尾点在较长轨迹上投影出对应区间；
-     * 4. 区间总里程过短（< MIN_MATCH_METERS）的视为噪声丢弃。
+     * 旧版只做空间最近邻，会把「反向行驶的同一条路」误判为同路段——比对结果全错。
+     * 这里在空间匹配基础上叠加行驶方向一致性判断：
+     * 1. 以较短轨迹为参照，逐点算其到另一条轨迹的最近距离 gap[i] + 最近点索引；
+     * 2. 逐点算参照点的切线方向 vs 另一条轨迹最近点的切线方向，方向差 < DIR_TOLERANCE 记「同向」；
+     * 3. 在空间连续区间内，只保留「方向一致」的连续子段，反向子段被自然切掉；
+     * 4. 子段里程过短（< MIN_MATCH_METERS）视为噪声丢弃。
      *
-     * 这样一条连续重叠的试驾路线产出**一条**比对结果；路线中途有分叉则自然断成多条。
+     * 方向用「轨迹切线方位角」（相邻 GPS 点连线方位角），不用 GPS 自带 bearing——
+     * 低速/静止时 GPS bearing 不可靠（常返回 0），切线方向更稳。
      *
-     * @return 按参照轨迹行进顺序排列的匹配路段列表
+     * @return 按参照轨迹行进顺序排列的、同向匹配路段列表
      */
     private fun matchSegments(baseGps: List<GpsFix>, trialGps: List<GpsFix>): List<Segment> {
         val base = baseGps.filter { it.lat != 0.0 || it.lon != 0.0 }
@@ -208,50 +266,96 @@ class ProcessingWorker(
         // 以较短轨迹为参照，较长轨迹用最近邻投影
         val trialIsRef = trialLen <= baseLen
         val ref = if (trialIsRef) trial else base
-        val refLen = if (trialIsRef) trialLen else baseLen
         val other = if (trialIsRef) base else trial
 
-        // 1. 逐点计算参照轨迹到另一条轨迹的最近距离
+        // 1. 逐点算：最近点索引 + 距离 + 方向一致性
         val refCum = cumulative(ref)
-        val gap = DoubleArray(ref.size)
-        for (i in ref.indices) {
+        val n = ref.size
+        val gap = DoubleArray(n)
+        val nearest = IntArray(n)
+        val sameDir = BooleanArray(n)
+        for (i in 0 until n) {
             val ni = nearestIndex(other, ref[i].lat, ref[i].lon)
+            nearest[i] = ni
             gap[i] = haversine(ref[i].lat, ref[i].lon, other[ni].lat, other[ni].lon)
+            val dr = tangentDirection(ref, i)
+            val do_ = tangentDirection(other, ni)
+            sameDir[i] = dr != null && do_ != null && angDiff(dr, do_) < DIR_TOLERANCE_DEG
         }
 
-        // 2. 聚类连续匹配区间
+        // 2. 在空间连续区间内，切出方向一致的连续子段
         val segments = mutableListOf<Segment>()
         var i = 0
-        while (i < ref.size) {
+        while (i < n) {
             if (gap[i] > MATCH_GAP_METERS) { i++; continue }
-            // 找到连续匹配区间 [i, j)
+            // 空间连续区间 [i, j)
             var j = i
-            while (j < ref.size && gap[j] <= MATCH_GAP_METERS) j++
-            // 区间内的点（j 指向第一个不匹配点，不包含）
-            val refSlice = ref.subList(i, j)
-            val sliceStartMeter = refCum[i]
-            val sliceEndMeter = refCum[j - 1]
-            val sliceLen = sliceEndMeter - sliceStartMeter
+            while (j < n && gap[j] <= MATCH_GAP_METERS) j++
 
-            if (refSlice.size >= 2 && sliceLen >= MIN_MATCH_METERS) {
-                val otherSlice = projectSlice(other, refSlice)
-                if (otherSlice != null && otherSlice.size >= 2) {
-                    val (basePts, trialPts) = if (trialIsRef) otherSlice to refSlice else refSlice to otherSlice
-                    segments.add(Segment(
-                        baseStartNs = basePts.first().tNs,
-                        baseEndNs = basePts.last().tNs,
-                        trialStartNs = trialPts.first().tNs,
-                        trialEndNs = trialPts.last().tNs,
-                        startMeter = sliceStartMeter,
-                        endMeter = sliceEndMeter,
-                        basePoints = basePts,
-                        trialPoints = trialPts
-                    ))
+            // 区间内方向一致的连续子段
+            var k = i
+            while (k < j) {
+                if (!sameDir[k]) { k++; continue }
+                var m = k
+                while (m < j && sameDir[m]) m++
+                // 方向一致子段 [k, m)
+                if (m - k >= 2) {
+                    val sliceStartMeter = refCum[k]
+                    val sliceEndMeter = refCum[m - 1]
+                    val sliceLen = sliceEndMeter - sliceStartMeter
+                    if (sliceLen >= MIN_MATCH_METERS) {
+                        val sIdx = nearest[k]
+                        val eIdx = nearest[m - 1]
+                        val lo = minOf(sIdx, eIdx)
+                        val hi = maxOf(sIdx, eIdx)
+                        if (hi - lo >= 1) {
+                            val refSlice = ref.subList(k, m)
+                            val otherSlice = other.subList(lo, hi + 1)
+                            val (basePts, trialPts) =
+                                if (trialIsRef) otherSlice to refSlice else refSlice to otherSlice
+                            segments.add(Segment(
+                                baseStartNs = basePts.first().tNs,
+                                baseEndNs = basePts.last().tNs,
+                                trialStartNs = trialPts.first().tNs,
+                                trialEndNs = trialPts.last().tNs,
+                                startMeter = sliceStartMeter,
+                                endMeter = sliceEndMeter,
+                                basePoints = basePts,
+                                trialPoints = trialPts
+                            ))
+                        }
+                    }
                 }
+                k = m
             }
             i = j
         }
         return segments
+    }
+
+    /** 轨迹点 i 的切线方位角（度，0..360）：用前后点连线，避免单点抖动 */
+    private fun tangentDirection(pts: List<GpsFix>, i: Int): Double? {
+        return when {
+            i > 0 && i < pts.size - 1 -> bearing(pts[i - 1], pts[i + 1])
+            i == 0 && pts.size > 1 -> bearing(pts[0], pts[1])
+            i == pts.size - 1 && pts.size > 1 -> bearing(pts[pts.size - 2], pts[pts.size - 1])
+            else -> null
+        }
+    }
+
+    /** a->b 的方位角（度，0..360） */
+    private fun bearing(a: GpsFix, b: GpsFix): Double {
+        val dLon = Math.toRadians(b.lon - a.lon)
+        val y = Math.sin(dLon) * Math.cos(Math.toRadians(b.lat))
+        val x = Math.cos(Math.toRadians(a.lat)) * Math.sin(Math.toRadians(b.lat)) -
+            Math.sin(Math.toRadians(a.lat)) * Math.cos(Math.toRadians(b.lat)) * Math.cos(dLon)
+        return (Math.toDegrees(Math.atan2(y, x)) + 360.0) % 360.0
+    }
+
+    /** 两个方位角的夹角（度，0..180） */
+    private fun angDiff(a: Double, b: Double): Double {
+        val d = Math.abs(a - b) % 360.0
+        return if (d > 180.0) 360.0 - d else d
     }
 
     /** 弧长参数化：返回与输入等长的累计里程数组 */
@@ -267,21 +371,6 @@ class ProcessingWorker(
     private fun arcLength(pts: List<GpsFix>): Double {
         val cum = cumulative(pts)
         return cum[cum.size - 1]
-    }
-
-    /**
-     * 把参考切片投影到另一条轨迹上，返回对应连续区间。
-     * 用参考切片首尾点的空间最近邻在另一条轨迹上确定 [startIdx, endIdx] 区间。
-     */
-    private fun projectSlice(other: List<GpsFix>, refSlice: List<GpsFix>): List<GpsFix>? {
-        if (other.size < 2 || refSlice.size < 2) return null
-        val startIdx = nearestIndex(other, refSlice.first().lat, refSlice.first().lon)
-        val endIdx = nearestIndex(other, refSlice.last().lat, refSlice.last().lon)
-        if (startIdx < 0 || endIdx < 0) return null
-        val lo = minOf(startIdx, endIdx)
-        val hi = maxOf(startIdx, endIdx)
-        if (hi - lo < 1) return null
-        return other.subList(lo, hi + 1)
     }
 
     /** 在轨迹中找距 (lat,lon) 最近的点索引（线性扫描，数据量小可接受） */
@@ -315,17 +404,20 @@ class ProcessingWorker(
             return FeatureSet("", 0f, 0f, 0f, 0f, -120f, FloatArray(0), -1f)
         }
 
+        // 实测 IMU 采样率：从时间戳序列推算（硬件标称 200Hz 实际约 253Hz，硬编码会导致 Mahony 姿态漂移）
+        val fs = measureSampleRate(aSeg)
+        android.util.Log.i("ProcessingWorker", "实测 IMU 采样率 = %.1f Hz".format(fs))
+
         // 静止标定（前 2 秒）
         val calibSamples = aSeg.take(400).map { doubleArrayOf(it.x, it.y, it.z) }
         val q0 = StaticCalibration.calibrate(calibSamples)
-        val ahrs = MahonyAHRS(kp = 1.0, sampleRate = 200.0)
+        val ahrs = MahonyAHRS(kp = 1.0, sampleRate = fs)
         ahrs.setQuaternion(q0[0], q0[1], q0[2], q0[3])
 
         // 预分配原始数组，避免 ArrayList<Double> 装箱 + 逐元素扩容
         val n = aSeg.size
         val vertical = DoubleArray(n)
         val horizontal = DoubleArray(n)
-        val dt = 1.0 / 200.0
         val world = DoubleArray(3) // 复用的投影缓冲区，零分配
 
         for (i in 0 until n) {
@@ -342,8 +434,8 @@ class ProcessingWorker(
 
         val rmsVertical = Dsp.rms(vertical).toFloat()
         val ppVertical = Dsp.peakToPeak(vertical).toFloat()
-        val bandE12 = Dsp.bandEnergy(vertical, 200.0, 1.0, 2.0).toFloat()
-        val bandE1015 = Dsp.bandEnergy(vertical, 200.0, 10.0, 15.0).toFloat()
+        val bandE12 = Dsp.bandEnergy(vertical, fs, 1.0, 2.0).toFloat()
+        val bandE1015 = Dsp.bandEnergy(vertical, fs, 10.0, 15.0).toFloat()
 
         // 40->80 计时：需要 GPS 速度，此处路段级不做（用整段 GPS 在 fallback 才有意义）
         // 简化：路段级 t4080 由速度曲线估算（无 GPS 速度时置 -1）
@@ -359,6 +451,20 @@ class ProcessingWorker(
             vibSpectrum3Axis = FloatArray(0),
             t4080 = t4080
         )
+    }
+
+    /**
+     * 从 IMU 时间戳序列实测采样率（Hz）。
+     * 取首尾时间差 / 帧数，稳健估计（中位数间隔更抗抖动，但首尾差已足够）。
+     * 兜底：帧数不足或时间戳异常时回退标称 200Hz。
+     */
+    private fun measureSampleRate(frames: List<ImuReader.ImuFrame>): Double {
+        if (frames.size < 10) return 200.0
+        val dtNs = (frames.last().tNs - frames.first().tNs).toDouble()
+        if (dtNs <= 0.0) return 200.0
+        val fs = (frames.size - 1) * 1e9 / dtNs
+        // 合理的 IMU 采样率范围（10~1000Hz），异常则回退标称值
+        return if (fs in 10.0..1000.0) fs else 200.0
     }
 
     /**
@@ -417,12 +523,13 @@ class ProcessingWorker(
         return ProfileJson.serialize(points)
     }
 
-    /** 新建 AHRS，用路段前 400 帧静止标定初始四元数 */
+    /** 新建 AHRS，用路段前 400 帧静止标定初始四元数（采样率按实测） */
     private fun newAhrs(accel: List<ImuReader.ImuFrame>, startNs: Long, endNs: Long): MahonyAHRS {
         val aSeg = sliceByTime(accel, startNs, endNs)
         val calibSamples = aSeg.take(400).map { doubleArrayOf(it.x, it.y, it.z) }
         val q0 = StaticCalibration.calibrate(calibSamples)
-        return MahonyAHRS(kp = 1.0, sampleRate = 200.0).apply {
+        val fs = measureSampleRate(aSeg)
+        return MahonyAHRS(kp = 1.0, sampleRate = fs).apply {
             setQuaternion(q0[0], q0[1], q0[2], q0[3])
         }
     }
@@ -449,12 +556,13 @@ class ProcessingWorker(
             ahrs.projectToWorldInline(a.x, a.y, a.z, world)
             vertical[i] = world[2]
         }
+        val fs = measureSampleRate(aSeg)
         return FeatureSet(
             segmentId = "",
             rmsVertical = Dsp.rms(vertical).toFloat(),
             ppVertical = Dsp.peakToPeak(vertical).toFloat(),
-            bandE12 = Dsp.bandEnergy(vertical, 200.0, 1.0, 2.0).toFloat(),
-            bandE1015 = Dsp.bandEnergy(vertical, 200.0, 10.0, 15.0).toFloat(),
+            bandE12 = Dsp.bandEnergy(vertical, fs, 1.0, 2.0).toFloat(),
+            bandE1015 = Dsp.bandEnergy(vertical, fs, 10.0, 15.0).toFloat(),
             splDbA = -120f,
             vibSpectrum3Axis = FloatArray(0),
             t4080 = -1f
@@ -552,6 +660,9 @@ class ProcessingWorker(
     companion object {
         /** 匹配度阈值：参照点到另一条轨迹最近点的距离（米），超过视为路线不重叠 */
         const val MATCH_GAP_METERS = 25.0
+
+        /** 方向差阈值（度）：两轨迹切线方向差 < 此值视为同向，超过则判反向、断开路段 */
+        const val DIR_TOLERANCE_DEG = 45.0
 
         /** 一个连续匹配区间的最短里程（米），过短视为噪声丢弃 */
         const val MIN_MATCH_METERS = 15.0

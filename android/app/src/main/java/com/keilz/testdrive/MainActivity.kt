@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -31,6 +32,9 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.DirectionsCar
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Label
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -60,6 +64,7 @@ import com.keilz.testdrive.ui.TrackTrajectoryView
 import com.keilz.testdrive.ui.TrackPoint
 import com.keilz.testdrive.ui.MapTrajectoryViewDual
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -99,9 +104,14 @@ class MainActivity : ComponentActivity() {
                     onStopRecording = { stopRecording(vm) },
                     onToggleSegment = { vm.toggleSegmentType() },
                     onProcess = { baseId, trialId -> process(vm, baseId, trialId) },
+                    onProcessBatch = { pairs -> processBatch(vm, pairs) },
                     onDeleteSession = { id -> vm.deleteSession(id) },
                     onDeleteComparison = { id -> vm.deleteComparison(id) },
-                    onUpdateSessionNote = { id, note -> vm.updateSessionNote(id, note) }
+                    onUpdateSessionNote = { id, note -> vm.updateSessionNote(id, note) },
+                    onUpdateSessionVehicle = { id, vehicle -> vm.updateSessionVehicle(id, vehicle) },
+                    onUpdateSessionTags = { id, tagIds -> vm.updateSessionTags(id, tagIds) },
+                    onCreateTag = { name, cb -> vm.createTag(name, cb) },
+                    onDeleteTag = { tagId -> vm.deleteTag(tagId) }
                 )
             }
         }
@@ -156,6 +166,12 @@ class MainActivity : ComponentActivity() {
             com.keilz.testdrive.pipeline.ProcessingWorker.enqueue(this, b, t)
         }
     }
+
+    private fun processBatch(vm: TestDriveViewModel, pairs: List<Pair<Long, Long>>) {
+        vm.processBatch(pairs) { b, t ->
+            com.keilz.testdrive.pipeline.ProcessingWorker.enqueue(this, b, t)
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -168,9 +184,14 @@ fun TestDriveScreen(
     onStopRecording: () -> Unit,
     onToggleSegment: () -> Unit,
     onProcess: (Long, Long) -> Unit,
+    onProcessBatch: (List<Pair<Long, Long>>) -> Unit,
     onDeleteSession: (Long) -> Unit,
     onDeleteComparison: (Long) -> Unit,
-    onUpdateSessionNote: (Long, String) -> Unit
+    onUpdateSessionNote: (Long, String) -> Unit,
+    onUpdateSessionVehicle: (Long, String) -> Unit,
+    onUpdateSessionTags: (Long, List<Long>) -> Unit,
+    onCreateTag: (String, (Long) -> Unit) -> Unit,
+    onDeleteTag: (Long) -> Unit
 ) {
     Scaffold(
         topBar = { TopAppBar(title = { Text("Test Drive") }) }
@@ -191,7 +212,9 @@ fun TestDriveScreen(
                         RecordingScreen(state, onStopRecording, onToggleSegment)
                     else -> HomeScreen(
                         state, onStartCalibration, onStartRecording, onProcess,
-                        onDeleteSession, onDeleteComparison, onUpdateSessionNote
+                        onProcessBatch,
+                        onDeleteSession, onDeleteComparison, onUpdateSessionNote,
+                        onUpdateSessionVehicle, onUpdateSessionTags, onCreateTag, onDeleteTag
                     )
                 }
             }
@@ -346,17 +369,26 @@ private fun RealtimeAccelChart(modifier: Modifier = Modifier) {
     val buffer = remember { mutableStateListOf<Pair<Long, Float>>() }
     // 当前垂向加速度实时值（用于顶部读数）
     var currentAccel by remember { mutableStateOf(0f) }
+    // 降采样：200Hz 采样若逐样本写 state 会每帧触发全量重组 + 扫全量 buffer，卡顿主因。
+    // 这里按时间节流到 ~30fps 批量写入，肉眼无差，重组次数降一个数量级。
+    val pending = remember { mutableListOf<Pair<Long, Float>>() }
+    var lastFlushNs by remember { mutableStateOf(0L) }
 
-    // 订阅垂向加速度流，追加到缓冲并裁剪到 15 秒
     LaunchedEffect(Unit) {
         com.keilz.testdrive.capture.CaptureState.vertAccelMs2.collect { v ->
             currentAccel = v
             val now = SystemClock.elapsedRealtimeNanos()
-            buffer.add(now to v)
-            // 裁剪：只保留 15 秒内的点
-            val cutoff = now - 15_000_000_000L
-            while (buffer.isNotEmpty() && buffer.first().first < cutoff) {
-                buffer.removeAt(0)
+            pending.add(now to v)
+            // 每 33ms（约 30fps）批量刷新一次，减少重组
+            if (now - lastFlushNs >= 33_000_000L) {
+                lastFlushNs = now
+                buffer.addAll(pending)
+                pending.clear()
+                // 裁剪：只保留 15 秒内的点
+                val cutoff = now - 15_000_000_000L
+                while (buffer.isNotEmpty() && buffer.first().first < cutoff) {
+                    buffer.removeAt(0)
+                }
             }
         }
     }
@@ -365,8 +397,11 @@ private fun RealtimeAccelChart(modifier: Modifier = Modifier) {
     val gridColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.2f)
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
     // 加速度幅值上限（m/s²，动态取当前窗口峰值的 1.2 倍，下限 ±2 防过于灵敏）
-    val peak = buffer.maxOfOrNull { kotlin.math.abs(it.second) } ?: 0f
-    val range = maxOf(peak * 1.2f, 2f)
+    // 仅在 buffer 大小变化时重算，避免每次重组全量扫 3000 点
+    val range = remember(buffer.size) {
+        val peak = buffer.maxOfOrNull { kotlin.math.abs(it.second) } ?: 0f
+        maxOf(peak * 1.2f, 2f)
+    }
 
     Column(modifier) {
         // 顶部读数行
@@ -446,9 +481,13 @@ private fun RealtimeNoiseChart(modifier: Modifier = Modifier) {
     val gridColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.2f)
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
     // 动态量程：取窗口内 dB 的 min/max，上下留 5% 余量；静音(-90)被排除，避免拉大量程
-    val active = buffer.map { it.second }.filter { it > -88f }
-    val loDb = if (active.isEmpty()) -90f else (active.minOrNull() ?: -90f) - 3f
-    val hiDb = if (active.isEmpty()) 0f else (active.maxOrNull() ?: 0f) + 3f
+    // 仅在 buffer 大小变化时重算（remember 以 size 为 key），避免每次重组全量扫
+    val (loDb, hiDb) = remember(buffer.size) {
+        val active = buffer.map { it.second }.filter { it > -88f }
+        val lo = if (active.isEmpty()) -90f else (active.minOrNull() ?: -90f) - 3f
+        val hi = if (active.isEmpty()) 0f else (active.maxOrNull() ?: 0f) + 3f
+        lo to hi
+    }
 
     Column(modifier) {
         Row(
@@ -498,18 +537,24 @@ private fun RealtimeNoiseChart(modifier: Modifier = Modifier) {
     }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     state: UiState,
     onStartCalibration: () -> Unit,
     onStartRecording: () -> Unit,
     onProcess: (Long, Long) -> Unit,
+    onProcessBatch: (List<Pair<Long, Long>>) -> Unit,
     onDeleteSession: (Long) -> Unit,
     onDeleteComparison: (Long) -> Unit,
-    onUpdateSessionNote: (Long, String) -> Unit
+    onUpdateSessionNote: (Long, String) -> Unit,
+    onUpdateSessionVehicle: (Long, String) -> Unit,
+    onUpdateSessionTags: (Long, List<Long>) -> Unit,
+    onCreateTag: (String, (Long) -> Unit) -> Unit,
+    onDeleteTag: (Long) -> Unit
 ) {
-    var selectedBase by remember { mutableStateOf<Long?>(null) }
-    var selectedTrial by remember { mutableStateOf<Long?>(null) }
+    // 多选比对集合（勾选哪些驾驶记录参与比对）
+    var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var expandedComparison by remember { mutableStateOf<Long?>(null) }
     // 记录管理：待删除会话（弹确认对话框）
     var pendingDelete by remember { mutableStateOf<SessionEntity?>(null) }
@@ -517,6 +562,16 @@ fun HomeScreen(
     var pendingDeleteComparison by remember { mutableStateOf<com.keilz.testdrive.data.ComparisonEntity?>(null) }
     // 待编辑备注的会话
     var pendingNoteEdit by remember { mutableStateOf<SessionEntity?>(null) }
+    // 待编辑标签的会话
+    var pendingTagsEdit by remember { mutableStateOf<SessionEntity?>(null) }
+
+    // 对比结果分组（按 base+trial，组内按路段排序）——纯计算，缓存避免列表滚动时反复 groupBy/sortedBy
+    val groupedComparisons = remember(state.comparisons) {
+        state.comparisons
+            .groupBy { it.baseSessionId to it.trialSessionId }
+            .map { (pair, segs) -> Triple(pair, segs.sortedBy { it.segmentIndex },
+                segs.sumOf { it.endMeter - it.startMeter }) }
+    }
 
     // 整页单 LazyColumn，会话与对比结果都作为 item，保证任何内容都能滚动可见
     LazyColumn(
@@ -567,47 +622,74 @@ fun HomeScreen(
             item(key = "sessions_empty") { Text("暂无会话，先录制一段行程", style = MaterialTheme.typography.bodyMedium) }
         } else {
             items(state.sessions, key = { "session_${it.sessionId}" }) { s ->
-                val isBase = selectedBase == s.sessionId
-                val isTrial = selectedTrial == s.sessionId
-                val selected = isBase || isTrial
-                SessionCard(s, isBase, isTrial, selected,
-                    onSelectBase = {
+                val isSelected = s.sessionId in selectedIds
+                SessionCard(s, isSelected,
+                    additionalTags = state.sessionTags[s.sessionId] ?: emptyList(),
+                    onToggleSelect = {
                         if (s.status == "DONE") {
-                            selectedBase = if (isBase) null else s.sessionId
-                            if (selectedBase != null && selectedTrial == s.sessionId) selectedTrial = null
-                        }
-                    },
-                    onSelectTrial = {
-                        if (s.status == "DONE") {
-                            selectedTrial = if (isTrial) null else s.sessionId
-                            if (selectedTrial != null && selectedBase == s.sessionId) selectedBase = null
+                            selectedIds = if (isSelected) selectedIds - s.sessionId
+                                else selectedIds + s.sessionId
                         }
                     },
                     onDelete = {
-                        if (selectedBase == s.sessionId) selectedBase = null
-                        if (selectedTrial == s.sessionId) selectedTrial = null
+                        selectedIds = selectedIds - s.sessionId
                         pendingDelete = s
                     },
                     onEditNote = {
                         pendingNoteEdit = s
+                    },
+                    onEditTags = {
+                        pendingTagsEdit = s
                     })
             }
         }
 
-        // 对比按钮
+        // 对比按钮（按车型分组，跨车型两两配对）
         item(key = "btn_compare") {
+            // 勾选的会话按车型分组；仅当 sessions/selectedIds 变化时重算
+            val byVehicle = remember(state.sessions, selectedIds) {
+                state.sessions.filter { it.sessionId in selectedIds }
+                    .groupBy { it.vehicle.trim().ifBlank { "未标注车型" } }
+            }
+            // 可对比条件：至少 2 个车型分组，且每组至少 1 条
+            val canCompare = byVehicle.keys.size >= 2
             Column {
                 Button(
-                    onClick = { selectedBase?.let { b -> selectedTrial?.let { t -> onProcess(b, t) } } },
-                    enabled = selectedBase != null && selectedTrial != null,
+                    onClick = {
+                        val groups = byVehicle.values.filter { it.isNotEmpty() }
+                        // 跨车型两两配对，收集所有 (base, trial) 对，一次性批量入队
+                        val pairs = mutableListOf<Pair<Long, Long>>()
+                        for (bi in groups.indices) {
+                            for (tj in bi + 1 until groups.size) {
+                                for (b in groups[bi]) {
+                                    for (t in groups[tj]) {
+                                        pairs.add(b.sessionId to t.sessionId)
+                                    }
+                                }
+                            }
+                        }
+                        if (pairs.isNotEmpty()) onProcessBatch(pairs)
+                    },
+                    enabled = canCompare,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("开始对比")
+                    Text(if (canCompare) "开始对比" else "开始对比（需勾选多个车型）")
                 }
-                if (selectedBase == null || selectedTrial == null) {
+                // 已勾选概览：按车型显示条数
+                if (selectedIds.isNotEmpty()) {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "需先在上方各选一条「基准」和一条「试驾」",
+                        "已勾选 ${selectedIds.size} 条：" +
+                            byVehicle.entries.joinToString("；") { "${it.key} ${it.value.size} 条" } +
+                            (if (canCompare) " → 将两两对比" else " → 需至少两个车型"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (canCompare) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "勾选要对比的驾驶记录，按车型自动分组，跨车型两两对比",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -622,20 +704,19 @@ fun HomeScreen(
         if (state.comparisons.isEmpty()) {
             item(key = "comparisons_empty") { Text("暂无对比结果", style = MaterialTheme.typography.bodyMedium) }
         } else {
-            // 按 (baseSessionId, trialSessionId) 分组，保持顺序
-            val groups = state.comparisons.groupBy { it.baseSessionId to it.trialSessionId }
-            groups.forEach { (pair, segs) ->
-                val sorted = segs.sortedBy { it.segmentIndex }
-                val totalMeters = sorted.sumOf { it.endMeter - it.startMeter }
+            // 用顶部缓存的 groupedComparisons（base+trial 分组 + 组内排序 + 总里程）
+            groupedComparisons.forEach { (pair, sorted, totalMeters) ->
                 // 组标题：会话对 + 总里程 + 删除按钮
                 item(key = "grp_${pair.first}_${pair.second}") {
+                    val gBase = vehicleNameOf(pair.first, state.sessions)
+                    val gTrial = vehicleNameOf(pair.second, state.sessions)
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("基准 #${pair.first} vs 试驾 #${pair.second}",
+                            Text("$gBase vs $gTrial",
                                 style = MaterialTheme.typography.titleSmall)
                             Text("总里程 %.2f km".format(totalMeters / 1000.0),
                                 style = MaterialTheme.typography.labelSmall,
@@ -694,7 +775,9 @@ fun HomeScreen(
             onDismissRequest = { pendingDeleteComparison = null },
             title = { Text("删除对比结果") },
             text = {
-                Text("确定删除「基准 #${c.baseSessionId} vs 试驾 #${c.trialSessionId}」这组对比结果？\n仅删除对比数据，不影响原始驾驶记录。")
+                val db = vehicleNameOf(c.baseSessionId, state.sessions)
+                val dt = vehicleNameOf(c.trialSessionId, state.sessions)
+                Text("确定删除「$db vs $dt」这组对比结果？\n仅删除对比数据，不影响原始驾驶记录。")
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -742,6 +825,140 @@ fun HomeScreen(
             }
         )
     }
+
+    // 标签编辑对话框（主 tag 单选 + 附加 tag 多选 + 新建/删除 tag）
+    pendingTagsEdit?.let { s ->
+        var mainVehicle by remember(s.sessionId) { mutableStateOf(s.vehicle) }
+        var selectedExtraIds by remember(s.sessionId) {
+            mutableStateOf((state.sessionTags[s.sessionId] ?: emptyList()).map { it.tagId }.toSet())
+        }
+        var newTagName by remember(s.sessionId) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { pendingTagsEdit = null },
+            title = { Text("编辑标签") },
+            text = {
+                Column {
+                    // 主标签（单选）
+                    Text("主标签（用于跨车型配对，如车型）", style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(6.dp))
+                    if (state.tags.isEmpty()) {
+                        Text("暂无标签，先在下方输入框创建", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        androidx.compose.foundation.layout.FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            state.tags.forEach { t ->
+                                val sel = t.name == mainVehicle
+                                androidx.compose.material3.FilterChip(
+                                    selected = sel,
+                                    onClick = { mainVehicle = if (sel) "" else t.name },
+                                    label = { Text(t.name) }
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    // 附加标签（多选）
+                    Text("附加标签（可选，如路况/天气/驾驶员）", style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(6.dp))
+                    if (state.tags.isEmpty()) {
+                        Text("暂无标签", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        androidx.compose.foundation.layout.FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            state.tags.forEach { t ->
+                                val sel = t.tagId in selectedExtraIds
+                                androidx.compose.material3.FilterChip(
+                                    selected = sel,
+                                    onClick = {
+                                        selectedExtraIds = if (sel) selectedExtraIds - t.tagId
+                                            else selectedExtraIds + t.tagId
+                                    },
+                                    label = { Text(t.name) }
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    // 新建标签
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = newTagName,
+                            onValueChange = { newTagName = it },
+                            modifier = Modifier.weight(1f),
+                            placeholder = { Text("新建标签名") },
+                            singleLine = true
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(
+                            onClick = {
+                                val n = newTagName.trim()
+                                if (n.isNotEmpty()) {
+                                    onCreateTag(n) { id ->
+                                        // 新建后默认作为附加标签选中（主标签保持不动，除非为空）
+                                        selectedExtraIds = selectedExtraIds + id
+                                        if (mainVehicle.isBlank()) {
+                                            // 若主标签为空，且用户想设为主标签，可由下一个 chip 点击决定
+                                        }
+                                    }
+                                    newTagName = ""
+                                }
+                            }
+                        ) {
+                            Text("添加")
+                        }
+                    }
+                    // 管理已有标签（删除）
+                    if (state.tags.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text("管理标签（点 × 删除）", style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        androidx.compose.foundation.layout.FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            state.tags.forEach { t ->
+                                androidx.compose.material3.InputChip(
+                                    selected = false,
+                                    onClick = {},
+                                    label = { Text(t.name) },
+                                    trailingIcon = {
+                                        Icon(
+                                            Icons.Outlined.Delete,
+                                            contentDescription = "删除 ${t.name}",
+                                            modifier = Modifier
+                                                .size(16.dp)
+                                                .clickable { onDeleteTag(t.tagId) },
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onUpdateSessionVehicle(s.sessionId, mainVehicle.trim())
+                    onUpdateSessionTags(s.sessionId, selectedExtraIds.toList())
+                    pendingTagsEdit = null
+                }) {
+                    Text("保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingTagsEdit = null }) { Text("取消") }
+            }
+        )
+    }
 }
 
 /** 首页顶部 hero：品牌渐变背景 + 仪表盘图标 + 标语 */
@@ -771,7 +988,7 @@ private fun BrandHero() {
             )
             Spacer(Modifier.width(12.dp))
             Text(
-                "基准车 vs 试驾车 · 滤震 / NVH / 加速对比",
+                "跨车型试驾对比 · 滤震 / NVH / 加速",
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color.White.copy(alpha = 0.9f)
             )
@@ -808,6 +1025,14 @@ fun ComparisonCard(
     val trialRed = com.keilz.testdrive.ui.trialColor()
     val good = com.keilz.testdrive.ui.goodColor()
 
+    // 车型名（胶囊标签），未标注回退「未标注#id」
+    val baseLabel = remember(c.baseSessionId, sessions) {
+        vehicleNameOf(c.baseSessionId, sessions)
+    }
+    val trialLabel = remember(c.trialSessionId, sessions) {
+        vehicleNameOf(c.trialSessionId, sessions)
+    }
+
     // 十字光标：光标里程（由数据分布图拖拽驱动），映射到地图位置点
     var cursorMeter by remember(c.comparisonId) { mutableStateOf<Double?>(null) }
     // 光标对应的地图位置（用 base 轨迹插值，缺省回退 trial）
@@ -820,8 +1045,8 @@ fun ComparisonCard(
     val primary = results.firstOrNull { it.metric == "rms_vertical" } ?: results.firstOrNull()
     val verdict = when {
         primary == null -> null
-        primary.better == true -> "试驾车更优"
-        primary.better == false -> "基准车更优"
+        primary.better == true -> "$trialLabel 更优"
+        primary.better == false -> "$baseLabel 更优"
         else -> "两车相当"
     }
     val verdictColor = when {
@@ -844,7 +1069,7 @@ fun ComparisonCard(
             ) {
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("路段 ${c.segmentIndex + 1}", style = MaterialTheme.typography.titleSmall)
+                        Text("$baseLabel vs $trialLabel", style = MaterialTheme.typography.titleSmall)
                         if (verdict != null) {
                             Spacer(Modifier.width(8.dp))
                             Box(
@@ -858,7 +1083,7 @@ fun ComparisonCard(
                         }
                     }
                     Text(
-                        "里程 %.0f–%.0f m".format(c.startMeter, c.endMeter),
+                        "匹配里程 %.0f m".format(c.endMeter),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -879,9 +1104,12 @@ fun ComparisonCard(
                     if (results.isEmpty()) {
                         Text("无有效结果（数据不足）", style = MaterialTheme.typography.bodySmall)
                     } else {
+                        // 一句话核心结论横幅（不埋底部，展开即见）
+                        VerdictBanner(results, baseLabel, trialLabel)
+                        Spacer(Modifier.height(8.dp))
                         RadarChart(results)
                         Spacer(Modifier.height(8.dp))
-                        ComparisonResultView(results)
+                        ComparisonResultView(results, baseLabel, trialLabel)
                     }
                     // 该路段的轨迹地图（base + trial 两条路径叠加在同一张地图）
                     Spacer(Modifier.height(12.dp))
@@ -890,10 +1118,10 @@ fun ComparisonCard(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("路段轨迹（地图）", style = MaterialTheme.typography.labelMedium)
+                        Text("轨迹（地图）", style = MaterialTheme.typography.labelMedium)
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            LegendDot(baseBlue, "基准")
-                            LegendDot(trialRed, "试驾")
+                            LegendDot(baseBlue, baseLabel)
+                            LegendDot(trialRed, trialLabel)
                         }
                     }
                     Spacer(Modifier.height(4.dp))
@@ -903,6 +1131,8 @@ fun ComparisonCard(
                             trialFixes = trialFixes,
                             baseColor = baseBlue,
                             trialColor = trialRed,
+                            baseLabel = baseLabel,
+                            trialLabel = trialLabel,
                             cursorPoint = cursorGeo
                         )
                     } else {
@@ -913,10 +1143,12 @@ fun ComparisonCard(
                     // 数据沿路段分布（距离-特征折线，base/trial 叠加）
                     if (profile.isNotEmpty()) {
                         Spacer(Modifier.height(16.dp))
-                        Text("数据沿路段分布（横轴 = 里程，点击/拖动查看读数）", style = MaterialTheme.typography.labelMedium)
+                        Text("数据沿里程分布（横轴 = 里程，点击/拖动查看读数）", style = MaterialTheme.typography.labelMedium)
                         Spacer(Modifier.height(4.dp))
                         com.keilz.testdrive.ui.DistanceProfileChart(
                             profile,
+                            baseLabel = baseLabel,
+                            trialLabel = trialLabel,
                             onCursorChange = { m -> cursorMeter = m }
                         )
                     }
@@ -926,12 +1158,18 @@ fun ComparisonCard(
                         Spacer(Modifier.height(16.dp))
                         Text("噪声频谱（1/3 倍频程，标注不适频段）", style = MaterialTheme.typography.labelMedium)
                         Spacer(Modifier.height(4.dp))
-                        com.keilz.testdrive.ui.NoiseSpectrumChart(noiseSpectrum)
+                        com.keilz.testdrive.ui.NoiseSpectrumChart(noiseSpectrum, baseLabel = baseLabel, trialLabel = trialLabel)
                     }
                 }
             }
         }
     }
+}
+
+/** 根据会话 ID 解析车型名（胶囊标签）；未标注回退「未标注#id」 */
+private fun vehicleNameOf(sessionId: Long, sessions: List<com.keilz.testdrive.data.SessionEntity>): String {
+    val v = sessions.firstOrNull { it.sessionId == sessionId }?.vehicle?.trim().orEmpty()
+    return v.ifBlank { "未标注#$sessionId" }
 }
 
 /** 图例小色块 + 文字 */
@@ -977,32 +1215,30 @@ private fun readTrack(trackFile: String, gpsFile: String): List<com.keilz.testdr
     }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun SessionCard(
     s: com.keilz.testdrive.data.SessionEntity,
-    isBase: Boolean,
-    isTrial: Boolean,
     selected: Boolean,
-    onSelectBase: () -> Unit,
-    onSelectTrial: () -> Unit,
+    additionalTags: List<com.keilz.testdrive.data.TagEntity>,
+    onToggleSelect: () -> Unit,
     onDelete: () -> Unit,
-    onEditNote: () -> Unit
+    onEditNote: () -> Unit,
+    onEditTags: () -> Unit
 ) {
     var track by remember(s.sessionId) { mutableStateOf<List<com.keilz.testdrive.ui.TrackPoint>>(emptyList()) }
     LaunchedEffect(s.sessionId) {
-        track = readTrack(s.trackFile, s.gpsFile)
+        track = withContext(kotlinx.coroutines.Dispatchers.IO) {
+            readTrack(s.trackFile, s.gpsFile)
+        }
     }
     val distM = remember(track) { com.keilz.testdrive.ui.trackDistanceMeters(track) }
-    val baseBlue = com.keilz.testdrive.ui.baseColor()
     val trialRed = com.keilz.testdrive.ui.trialColor()
+    val selectColor = MaterialTheme.colorScheme.primary
 
     // 选中态容器色平滑过渡
     val containerColor by animateColorAsState(
-        targetValue = when {
-            isBase -> baseBlue.copy(alpha = 0.10f)
-            isTrial -> trialRed.copy(alpha = 0.10f)
-            else -> Color.Transparent
-        },
+        targetValue = if (selected) selectColor.copy(alpha = 0.10f) else Color.Transparent,
         animationSpec = tween(200),
         label = "sessionSelected"
     )
@@ -1013,9 +1249,8 @@ fun SessionCard(
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
-    // 时间/时长（人类可读）
-    val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
-    val startStr = fmt.format(java.util.Date(s.startTime))
+    // 时间/时长（人类可读）——SimpleDateFormat 构造昂贵，提为顶层常量复用
+    val startStr = sessionTimeFmt.format(java.util.Date(s.startTime))
     val durationSec = ((s.endTime ?: System.currentTimeMillis()) - s.startTime) / 1000
     val durationStr = if (s.status == "RECORDING") "录制中"
         else "%d:%02d".format(durationSec / 60, durationSec % 60)
@@ -1025,17 +1260,13 @@ fun SessionCard(
         colors = CardDefaults.cardColors(containerColor = containerColor)
     ) {
         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.Top) {
-            // 左侧选中色条（基准蓝 / 试驾红 / 无）
+            // 左侧选中色条（选中态主色 / 无）
             Box(
                 Modifier
                     .width(4.dp)
                     .heightIn(min = 56.dp)
                     .background(
-                        when {
-                            isBase -> baseBlue
-                            isTrial -> trialRed
-                            else -> Color.Transparent
-                        },
+                        if (selected) selectColor else Color.Transparent,
                         shape = androidx.compose.foundation.shape.RoundedCornerShape(2.dp)
                     )
             )
@@ -1068,19 +1299,43 @@ fun SessionCard(
                         Text(s.status, style = MaterialTheme.typography.labelSmall, color = statusColor)
                     }
                     Spacer(Modifier.width(12.dp))
-                    if (s.status == "DONE") {
-                        // 选为基准 / 选为试驾（图标化）
-                        SelectionChip(
-                            label = "基准", selected = isBase, color = baseBlue, onClick = onSelectBase
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        SelectionChip(
-                            label = "试驾", selected = isTrial, color = trialRed, onClick = onSelectTrial
-                        )
-                    } else {
-                        Text("未完成，暂不可选", style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    // 标签胶囊（主 tag + 附加 tag，点击编辑）
+                    androidx.compose.foundation.layout.FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        TagChip(s.vehicle, isMain = true, onClick = onEditTags)
+                        additionalTags.forEach { t ->
+                            TagChip(t.name, isMain = false, onClick = onEditTags)
+                        }
+                        if (s.vehicle.isBlank() && additionalTags.isEmpty()) {
+                            TagChip("", isMain = false, isPlaceholder = true, onClick = onEditTags)
+                        }
                     }
+                }
+                // 比对选择勾选框（DONE 才可选）
+                if (s.status == "DONE") {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable(onClick = onToggleSelect)
+                    ) {
+                        Checkbox(
+                            checked = selected,
+                            onCheckedChange = { onToggleSelect() },
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            if (selected) "已选入比对" else "选入比对",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (selected) selectColor else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    Spacer(Modifier.height(6.dp))
+                    Text("未完成，暂不可选", style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 // 备注展示（有内容时显示）
                 if (s.note.isNotBlank()) {
@@ -1100,7 +1355,7 @@ fun SessionCard(
                 TrackTrajectoryView(
                     track,
                     modifier = Modifier.fillMaxWidth(),
-                    color = if (isBase) baseBlue else if (isTrial) trialRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (selected) selectColor else MaterialTheme.colorScheme.onSurfaceVariant,
                     height = 56.dp
                 )
             }
@@ -1119,35 +1374,100 @@ fun SessionCard(
     }
 }
 
-/** 选择基准/试驾的小型 chip（带勾选图标 + 颜色过渡） */
+/** 通用标签胶囊：主 tag 用主色实心，附加 tag 用次级色，占位显示「+ 标签」虚线；点击编辑 */
 @Composable
-private fun SelectionChip(
-    label: String,
-    selected: Boolean,
-    color: Color,
-    onClick: () -> Unit
+private fun TagChip(
+    name: String,
+    isMain: Boolean,
+    onClick: () -> Unit,
+    isPlaceholder: Boolean = false
 ) {
-    val textColor by animateColorAsState(
-        targetValue = if (selected) color else MaterialTheme.colorScheme.onSurfaceVariant,
-        animationSpec = tween(200), label = "chipText"
-    )
+    if (isPlaceholder) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .border(
+                    1.dp,
+                    MaterialTheme.colorScheme.outline,
+                    androidx.compose.foundation.shape.RoundedCornerShape(16.dp)
+                )
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+                .clickable(onClick = onClick)
+        ) {
+            Icon(
+                Icons.Outlined.Add,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+            Text("标签", style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        return
+    }
+    val bg = if (isMain) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+        else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+    val fg = if (isMain) MaterialTheme.colorScheme.primary
+        else MaterialTheme.colorScheme.onSecondaryContainer
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
-            .background(
-                if (selected) color.copy(alpha = 0.12f) else Color.Transparent,
-                androidx.compose.foundation.shape.RoundedCornerShape(16.dp)
-            )
-            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .background(bg, androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+            .padding(horizontal = 10.dp, vertical = 4.dp)
             .clickable(onClick = onClick)
     ) {
-        if (selected) {
-            Icon(Icons.Filled.Check, contentDescription = null,
-                tint = color, modifier = Modifier.size(14.dp))
-            Spacer(Modifier.width(2.dp))
-        }
-        Text(label, style = MaterialTheme.typography.labelMedium, color = textColor)
+        Icon(
+            if (isMain) Icons.Outlined.DirectionsCar else Icons.Outlined.Label,
+            contentDescription = null,
+            tint = fg,
+            modifier = Modifier.size(14.dp)
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(name, style = MaterialTheme.typography.labelMedium, color = fg)
     }
 }
 
 private fun abs(x: Float) = kotlin.math.abs(x)
+
+/** 会话时间格式化器（顶层复用，避免每次重组新建 SimpleDateFormat）。仅主线程调用，线程安全。 */
+private val sessionTimeFmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+
+/**
+ * 一句话核心结论横幅（展开对比即见，不埋底部）。
+ * 从首要指标（滤震 RMS）给出方向性结论 + 提示噪声/振动口径。
+ */
+@Composable
+private fun VerdictBanner(
+    results: List<com.keilz.testdrive.data.ComparisonResult>,
+    baseLabel: String = "基准",
+    trialLabel: String = "试驾"
+) {
+    val primary = results.firstOrNull { it.metric == "rms_vertical" } ?: results.firstOrNull()
+    val hasNvh = results.any { it.metric == "spl_dba" }
+    val good = com.keilz.testdrive.ui.goodColor()
+
+    val (text, color) = when {
+        primary == null -> "本次对比数据不足，无法下结论" to MaterialTheme.colorScheme.onSurfaceVariant
+        primary.better == true -> "本次对比 $trialLabel 滤震更优" to good
+        primary.better == false -> "本次对比 $baseLabel 滤震更优" to MaterialTheme.colorScheme.onSurfaceVariant
+        else -> "本次对比两车滤震相当" to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Surface(
+        color = color.copy(alpha = 0.10f),
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(text, style = MaterialTheme.typography.bodyLarge, color = color)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "口径：垂向加速度经 Mahony 姿态解算后取 RMS，越小越稳；" +
+                    if (hasNvh) "噪声为手机麦克风相对 dB，仅同路段对比，越高越吵。" else "",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}

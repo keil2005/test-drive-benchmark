@@ -149,7 +149,11 @@ fun SpectrumChart(
 }
 
 @Composable
-fun ComparisonResultView(results: List<ComparisonResult>) {
+fun ComparisonResultView(
+    results: List<ComparisonResult>,
+    baseLabel: String = "基准",
+    trialLabel: String = "试驾"
+) {
     val good = goodColor()
     Column {
         results.forEach { r ->
@@ -169,8 +173,8 @@ fun ComparisonResultView(results: List<ComparisonResult>) {
                     }
                     // 胜负：明确方向（相对谁），并用 ✓/✗ + 绿/error 色表达，不再用「红」表示差
                     val (betterText, color) = when {
-                        r.better == true -> "试驾车更优" to good
-                        r.better == false -> "基准车更优" to MaterialTheme.colorScheme.error
+                        r.better == true -> "$trialLabel 更优" to good
+                        r.better == false -> "$baseLabel 更优" to MaterialTheme.colorScheme.error
                         else -> "两车相当" to MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     val sigText = if (r.significant) "差异显著" else "差异不明显"
@@ -184,7 +188,7 @@ fun ComparisonResultView(results: List<ComparisonResult>) {
                         style = MaterialTheme.typography.bodyLarge
                     )
                     Text(
-                        "基准 $baseStr → 试驾 $trialStr（$sigText）",
+                        "$baseLabel $baseStr → $trialLabel $trialStr（$sigText）",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -215,6 +219,8 @@ private fun formatMetric(v: Float, metric: String): String = when (metric) {
 fun DistanceProfileChart(
     points: List<ProfileJson.ProfilePoint>,
     modifier: Modifier = Modifier,
+    baseLabel: String = "基准",
+    trialLabel: String = "试驾",
     onCursorChange: ((Double?) -> Unit)? = null
 ) {
     if (points.isEmpty()) {
@@ -249,8 +255,8 @@ fun DistanceProfileChart(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            LegendRow(baseColor, "基准")
-            LegendRow(trialColor, "试驾")
+            LegendRow(baseColor, baseLabel)
+            LegendRow(trialColor, trialLabel)
         }
         specs.forEach { spec ->
             Column {
@@ -278,7 +284,7 @@ fun DistanceProfileChart(
 
         // 光标读数面板（当光标激活时显示）
         if (cursorPoint != null && cursorMeter != null) {
-            CursorReadoutPanel(cursorPoint, specs, baseColor, trialColor, cursorMeter!!)
+            CursorReadoutPanel(cursorPoint, specs, baseColor, trialColor, cursorMeter!!, baseLabel, trialLabel)
         }
     }
 }
@@ -298,7 +304,9 @@ private fun CursorReadoutPanel(
     specs: List<MetricSpec>,
     baseColor: Color,
     trialColor: Color,
-    cursorMeter: Double
+    cursorMeter: Double,
+    baseLabel: String = "基准",
+    trialLabel: String = "试驾"
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -321,9 +329,9 @@ private fun CursorReadoutPanel(
                     Text(spec.name, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("基准 ${"%.2f".format(spec.baseOf(p))}",
+                        Text("$baseLabel ${"%.2f".format(spec.baseOf(p))}",
                             style = MaterialTheme.typography.bodySmall, color = baseColor)
-                        Text("试驾 ${"%.2f".format(spec.trialOf(p))}",
+                        Text("$trialLabel ${"%.2f".format(spec.trialOf(p))}",
                             style = MaterialTheme.typography.bodySmall, color = trialColor)
                     }
                 }
@@ -468,7 +476,7 @@ private fun metricName(m: String) = when (m) {
     "pp_vertical" -> "冲击峰峰值"
     "bandE12" -> "簧上能量"
     "bandE1015" -> "簧下能量"
-    "spl_dba" -> "声压级"
+    "spl_dba" -> "声压级(相对)"
     "t4080" -> "40→80耗时"
     else -> m
 }
@@ -607,7 +615,9 @@ fun TrajectoryView(
 @Composable
 fun NoiseSpectrumChart(
     bands: List<com.keilz.testdrive.data.NoiseSpectrumJson.Band>,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    baseLabel: String = "基准",
+    trialLabel: String = "试驾"
 ) {
     val baseColor = baseColor()
     val trialColor = trialColor()
@@ -624,9 +634,16 @@ fun NoiseSpectrumChart(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            LegendSwatch(baseColor, "基准")
-            LegendSwatch(trialColor, "试驾")
+            LegendSwatch(baseColor, baseLabel)
+            LegendSwatch(trialColor, trialLabel)
         }
+        Spacer(Modifier.height(4.dp))
+        // 读数说明：相对值 + 方向提示（越高越吵），避免把相对 dB 误读成真实分贝
+        Text(
+            "纵轴为相对声级（手机麦克风无绝对标定，仅用于两车同路段对比）· 越高越吵",
+            style = MaterialTheme.typography.labelSmall,
+            color = labelColor
+        )
         Spacer(Modifier.height(4.dp))
         Canvas(Modifier.fillMaxWidth().height(220.dp)) {
             if (bands.isEmpty()) return@Canvas

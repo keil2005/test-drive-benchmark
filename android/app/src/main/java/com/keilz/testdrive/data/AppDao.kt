@@ -44,4 +44,36 @@ interface AppDao {
 
     @Query("DELETE FROM segments WHERE routeId = :id")
     suspend fun deleteSegmentsByRoute(id: Long)
+
+    // ── 标签库 ──────────────────────────────────────────────
+    @Query("SELECT * FROM tags ORDER BY name")
+    suspend fun getAllTags(): List<TagEntity>
+
+    @Query("SELECT * FROM tags WHERE name = :name")
+    suspend fun getTagByName(name: String): TagEntity?
+
+    @Insert suspend fun insertTag(t: TagEntity): Long
+
+    @Query("DELETE FROM tags WHERE tagId = :id")
+    suspend fun deleteTag(id: Long)
+
+    @Query("DELETE FROM session_tags WHERE tagId = :id")
+    suspend fun deleteSessionTagsByTag(id: Long)
+
+    // ── 会话-附加标签关联 ──────────────────────────────────
+    @Query("SELECT tagId FROM session_tags WHERE sessionId = :sessionId")
+    suspend fun getTagIdsForSession(sessionId: Long): List<Long>
+
+    @Query("""
+        SELECT t.* FROM tags t
+        INNER JOIN session_tags st ON t.tagId = st.tagId
+        WHERE st.sessionId = :sessionId
+        ORDER BY t.name
+    """)
+    suspend fun getTagsForSession(sessionId: Long): List<TagEntity>
+
+    @Insert suspend fun insertSessionTag(st: SessionTagEntity)
+
+    @Query("DELETE FROM session_tags WHERE sessionId = :sessionId")
+    suspend fun deleteSessionTagsBySession(sessionId: Long)
 }
