@@ -49,6 +49,9 @@ interface AppDao {
     @Query("SELECT * FROM tags ORDER BY name")
     suspend fun getAllTags(): List<TagEntity>
 
+    @Query("SELECT * FROM tags WHERE kind = :kind ORDER BY name")
+    suspend fun getTagsByKind(kind: String): List<TagEntity>
+
     @Query("SELECT * FROM tags WHERE name = :name")
     suspend fun getTagByName(name: String): TagEntity?
 

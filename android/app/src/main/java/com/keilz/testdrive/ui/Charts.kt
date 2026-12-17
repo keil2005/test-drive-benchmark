@@ -26,30 +26,88 @@ import kotlin.math.*
  * 纯 Compose Canvas 自绘，无第三方图表库依赖。
  */
 
+/**
+ * 统一综合判定：结论横幅 / 折叠态 badge / 雷达图 三处共用的胜负口径。
+ * 与雷达图面积同源——基于「全维度显著指标的综合优势」判定，而非只看单一首要指标。
+ *
+ * 规则：
+ *  - 只统计 significant（|Δ|>2σ）的指标，不显著项无信息量、不参与判定；
+ *  - 每项标准化优势幅度 = |Δ|/σ（σ 越小、差越显著，权重越大）；
+ *  - 累计 trial 优势 − base 优势 → 正=试驾更优，负=基准更优，≈0=相当。
+ *
+ * 返回 +1=试驾(trial)更优，-1=基准(base)更优，0=两车相当。
+ */
+fun overallVerdict(results: List<com.keilz.testdrive.data.ComparisonResult>): Int {
+    val sig = results.filter { it.significant }
+    if (sig.isEmpty()) return 0
+    var adv = 0.0
+    for (r in sig) {
+        val sigma = r.sigma.takeIf { it > 0f } ?: continue
+        val magnitude = kotlin.math.abs(r.delta) / sigma  // 标准化优势幅度
+        // better==true → trial 占优记正；false → base 占优记负
+        when (r.better) {
+            true -> adv += magnitude
+            false -> adv -= magnitude
+            null -> {}
+        }
+    }
+    // 阈值：综合优势不足 0.5σ 视为相当（避免微弱差异误判方向）
+    return when {
+        adv > 0.5 -> 1
+        adv < -0.5 -> -1
+        else -> 0
+    }
+}
+
+/**
+ * 单指标标准化优势 0~1（trial 更优→接近 1，base 更优→接近 0，0.5=相当）。
+ * 与 overallVerdict 同源：基于 Δ/σ，t4080 越大越优，其余越小越优。
+ */
+private fun normAdv(r: com.keilz.testdrive.data.ComparisonResult): Float {
+    val sigma = r.sigma.takeIf { it > 0f } ?: return 0.5f
+    val adv = when {
+        r.metric == "t4080" -> (r.trial - r.base) / sigma   // 越大越优
+        else -> (r.base - r.trial) / sigma                  // 越小越优
+    }
+    return (0.5f + 0.5f * (adv / 2f).coerceIn(-1f, 1f)).coerceIn(0f, 1f)
+}
+
 @Composable
 fun RadarChart(
     results: List<ComparisonResult>,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    baseLabel: String = "基准",
+    trialLabel: String = "试驾",
+    baseColor: Color = Color(0xFF1E88E5),
+    trialColor: Color = Color(0xFFE53935)
 ) {
-    // 按维度聚合：每个维度取子指标归一化值的平均，得到雷达图 3 个顶点
+    // 按维度聚合：每个维度计算两车各自的「优势度」(0~1)，与结论口径一致。
+    // 关键：不能按「谁赢记 1 分」计数（否则单指标维度会顶满外圈、多指标维度被稀释，
+    // 造成「结论说 N90 优、雷达图面积却反向」的矛盾）。
+    // 改为基于数值差 Δ 归一化：对每个子指标取 |Δ|/σ 的标准化优势，再按维度取平均，
+    // 让多边形面积真正反映「综合优劣程度」，与 VerdictBanner/Scoring 同源。
     val dims = listOf(
         com.keilz.testdrive.data.Dimension.FILTER,
         com.keilz.testdrive.data.Dimension.NVH,
         com.keilz.testdrive.data.Dimension.ACCEL
     )
     val labels = listOf("滤震", "NVH", "加速")
-    val dimValues = dims.map { dim ->
+    val baseScore = dims.map { dim ->
         val subs = results.filter { it.dimension == dim }
-        if (subs.isEmpty()) 0f
-        else subs.map { r -> (abs(r.delta) / max(r.sigma, 1e-6f) / 3.0f).coerceIn(0f, 1f) }.average().toFloat()
+        if (subs.isEmpty()) 0.5f
+        else subs.map { r -> 1f - normAdv(r) }.average().toFloat()
+    }
+    val trialScore = dims.map { dim ->
+        val subs = results.filter { it.dimension == dim }
+        if (subs.isEmpty()) 0.5f
+        else subs.map { r -> normAdv(r) }.average().toFloat()
     }
 
     Column(modifier = modifier) {
-        Text("差异显著性（越大越显著，方向见下方指标明细）",
+        Text("谁更优（越靠外圈越优，两车包络对比）",
             style = MaterialTheme.typography.labelMedium)
         val gridColor = MaterialTheme.colorScheme.outlineVariant
-        val dataColor = MaterialTheme.colorScheme.primary
-        Canvas(modifier = Modifier.fillMaxWidth().height(240.dp)) {
+        Canvas(modifier = Modifier.fillMaxWidth().height(220.dp)) {
             val center = Offset(size.width / 2, size.height / 2)
             val radius = min(size.width, size.height) / 2 - 40.dp.toPx()
             val n = dims.size
@@ -69,7 +127,7 @@ fun RadarChart(
                 drawPath(path, gridColor, style = Stroke(width = 1.dp.toPx()))
             }
 
-            // 轴线
+            // 轴线 + 顶点标签
             for (i in 0 until n) {
                 val angle = -PI / 2 + i * angleStep
                 drawLine(gridColor, center,
@@ -78,31 +136,53 @@ fun RadarChart(
                     strokeWidth = 1.dp.toPx())
             }
 
-            // 数据多边形
-            val path = Path()
-            dimValues.forEachIndexed { i, v ->
-                val angle = -PI / 2 + i * angleStep
-                val rr = radius * v
-                val p = Offset(center.x + (rr * cos(angle)).toFloat(),
-                    center.y + (rr * sin(angle)).toFloat())
-                if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y)
+            // 数据多边形（先 base 后 trial，trial 在上层）
+            fun polygonPath(score: List<Float>): Path {
+                val p = Path()
+                score.forEachIndexed { i, v ->
+                    val angle = -PI / 2 + i * angleStep
+                    val rr = radius * v.coerceIn(0f, 1f)
+                    val pt = Offset(center.x + (rr * cos(angle)).toFloat(),
+                        center.y + (rr * sin(angle)).toFloat())
+                    if (i == 0) p.moveTo(pt.x, pt.y) else p.lineTo(pt.x, pt.y)
+                }
+                p.close()
+                return p
             }
-            path.close()
-            drawPath(path, dataColor.copy(alpha = 0.4f))
-            drawPath(path, dataColor, style = Stroke(width = 2.dp.toPx()))
+            val basePath = polygonPath(baseScore)
+            val trialPath = polygonPath(trialScore)
+            drawPath(basePath, baseColor.copy(alpha = 0.25f))
+            drawPath(basePath, baseColor, style = Stroke(width = 2.dp.toPx()))
+            drawPath(trialPath, trialColor.copy(alpha = 0.25f))
+            drawPath(trialPath, trialColor, style = Stroke(width = 2.dp.toPx()))
         }
 
-        // 图例（顶点维度名 + 数值）
+        // 图例：两车颜色 + 顶点维度名
         Row(
             Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
         ) {
             labels.forEachIndexed { i, label ->
-                Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
-                    Text(label, style = MaterialTheme.typography.bodySmall)
-                    Text("%.2f".format(dimValues[i]), style = MaterialTheme.typography.labelSmall)
-                }
+                Text(label, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+        ) {
+            Box(Modifier.size(10.dp).background(baseColor, androidx.compose.foundation.shape.RoundedCornerShape(2.dp)))
+            Spacer(Modifier.width(4.dp))
+            Text(baseLabel, style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.width(16.dp))
+            Box(Modifier.size(10.dp).background(trialColor, androidx.compose.foundation.shape.RoundedCornerShape(2.dp)))
+            Spacer(Modifier.width(4.dp))
+            Text(trialLabel, style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

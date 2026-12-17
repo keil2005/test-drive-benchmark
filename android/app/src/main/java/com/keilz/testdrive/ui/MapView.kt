@@ -3,6 +3,7 @@ package com.keilz.testdrive.ui
 import android.content.Context
 import android.graphics.Color as AndroidColor
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -86,6 +87,9 @@ fun MapTrajectoryView(
             MapView(ctx).apply {
                 setTileSource(TileSourceFactory.MAPNIK)
                 setMultiTouchControls(true)
+                // 限制缩放级别，避免用户双指放大到超出卡片、侵占其他界面空间
+                setMinZoomLevel(MIN_ZOOM)
+                setMaxZoomLevel(MAX_ZOOM)
                 controller.setZoom(16.0)
                 controller.setCenter(geoPoints.first())
 
@@ -190,12 +194,25 @@ fun MapTrajectoryViewDual(
     val allPts = remember(basePts, trialPts) { basePts + trialPts }
     val center = remember(allPts) { allPts.firstOrNull() ?: GeoPoint(0.0, 0.0) }
 
+    // 持有地图实例引用，供 LaunchedEffect 在光标变化时切换缩放
+    var mapView by remember { mutableStateOf<MapView?>(null) }
+
     AndroidView(
-        modifier = modifier.fillMaxWidth().height(height),
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .clipToBounds(),   // 裁剪溢出绘制：osmdroid Polyline 不裁剪到 View 边界，zoom 过大时轨迹会溢出到下方图表，必须 UI 层硬裁
         factory = { ctx ->
-            MapView(ctx).apply {
+            object : MapView(ctx) {
+                // 彻底禁用手动交互：缩放/平移全由 App 根据「是否有点选光标」自动控制，防止地图跑偏
+                override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+                    return true // 吞掉所有触摸事件，禁用手动缩放/平移
+                }
+            }.apply {
                 setTileSource(TileSourceFactory.MAPNIK)
-                setMultiTouchControls(true)
+                setMultiTouchControls(false)
+                setBuiltInZoomControls(false)
+                setFlingEnabled(false)
                 controller.setZoom(16.0)
                 controller.setCenter(center)
 
@@ -217,18 +234,16 @@ fun MapTrajectoryViewDual(
                         setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM); title = "$trialLabel 起点"
                     })
                 }
-                // 光标位置点（若已有）
-                cursorPoint?.let { cp ->
-                    overlays.add(Marker(this).apply {
-                        position = cp; setDefaultIcon()
-                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM); title = CURSOR_TITLE
-                    })
+                // 初始显示全貌：等 layout 完成（宽高非 0）后用官方 zoomToBoundingBox 贴合，
+                // 传入 padding 容纳 marker 图标与线宽；官方实现已正确处理时序与取整。
+                var fitted = false
+                addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                    if (!fitted && v.width > 0 && v.height > 0) {
+                        fitted = true
+                        zoomToBoundingBox(boundingBoxOf(allPts), false, MAP_FIT_PADDING_PX)
+                    }
                 }
-
-                post {
-                    val box = boundingBoxOf(allPts)
-                    zoomToBoundingBox(box, true, 64)
-                }
+                mapView = this
             }
         },
         update = { map ->
@@ -256,9 +271,56 @@ fun MapTrajectoryViewDual(
             map.invalidate()
         }
     )
+
+    // 光标变化时切换缩放：无光标 → 全貌；有光标 → 放大 3 倍并居中到光标位置
+    LaunchedEffect(cursorPoint, mapView, allPts) {
+        val map = mapView ?: return@LaunchedEffect
+        if (cursorPoint != null) {
+            // 有光标：先精确贴合全貌拿基准 zoom，再放大 3 倍线性并居中到光标位置
+            setCenterAndZoom(map, boundingBoxOf(allPts))
+            map.controller.setZoom(map.zoomLevelDouble + ZOOM_BOOST_LOG2)
+            map.controller.setCenter(cursorPoint)
+        } else {
+            // 无光标：精确贴合全貌
+            setCenterAndZoom(map, boundingBoxOf(allPts))
+        }
+    }
 }
 
+/**
+ * 把地图视野精确贴合包围盒并居中，留安全边距容纳 marker 图标与折线线宽。
+ * 不依赖 zoomToBoundingBox（其动画/边距不可控），显式算 zoom 贴边。
+ */
+private fun setCenterAndZoom(
+    map: MapView,
+    box: org.osmdroid.util.BoundingBox,
+    paddingPx: Int = MAP_FIT_PADDING_PX
+) {
+    // layout 未完成（宽高为 0）时 getBoundingBoxZoom 会算出 -Infinity，污染地图状态，直接跳过
+    if (map.width <= 0 || map.height <= 0) return
+    if (box.latNorth == box.latSouth && box.lonEast == box.lonWest) return
+    val usableW = (map.width - 2 * paddingPx).coerceAtLeast(1)
+    val usableH = (map.height - 2 * paddingPx).coerceAtLeast(1)
+    val zoom = MapView.getTileSystem().getBoundingBoxZoom(box, usableW, usableH)
+    if (zoom.isFinite()) {
+        map.controller.setZoom(zoom)
+        map.controller.setCenter(box.centerWithDateLine)
+        map.invalidate()
+    }
+}
+
+/** 光标 marker 的标题标识（用于 update 时定位并移除旧光标点） */
 private const val CURSOR_TITLE = "光标位置"
+
+/** 地图贴合时的边距（像素），容纳起点/终点 marker 图标与折线线宽，避免贴边后溢出卡片 */
+private const val MAP_FIT_PADDING_PX = 48
+
+/** 地图缩放级别上下限（单轨迹 MapTrajectoryView 用） */
+private const val MIN_ZOOM = 12.0
+private const val MAX_ZOOM = 18.0
+
+/** 光标模式下相对全貌的放大倍数（3 倍线性）对应的 zoom 增量 = log2(3) ≈ 1.585 */
+private const val ZOOM_BOOST_LOG2 = 1.585
 
 /** 计算 GPS 轨迹的包围盒（用于地图缩放适配） */
 private fun boundingBoxOf(points: List<GeoPoint>): org.osmdroid.util.BoundingBox {

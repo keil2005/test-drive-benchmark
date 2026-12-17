@@ -31,7 +31,8 @@ data class UiState(
     val routes: List<RouteEntity> = emptyList(),
     val comparisons: List<ComparisonEntity> = emptyList(),
     val sessions: List<SessionEntity> = emptyList(),
-    val tags: List<TagEntity> = emptyList(),
+    val tags: List<TagEntity> = emptyList(),             // 通用附加标签（路况/天气/驾驶员等）
+    val vehicleTags: List<TagEntity> = emptyList(),      // 车型库（主标签，独立池子）
     val sessionTags: Map<Long, List<TagEntity>> = emptyMap(),  // sessionId -> 附加 tag 列表
     val activeRecording: ActiveRecording? = null,
     val currentSegmentType: String = "STEADY",
@@ -63,9 +64,10 @@ class TestDriveViewModel(app: Application) : AndroidViewModel(app) {
             val routes = dao.getAllRoutes()
             val comparisons = dao.getAllComparisons()
             val sessions = dao.getAllSessions()
-            val tags = dao.getAllTags()
+            val tags = dao.getTagsByKind(TagEntity.KIND_GENERIC)
+            val vehicleTags = dao.getTagsByKind(TagEntity.KIND_VEHICLE)
             val sessionTags = loadSessionTags(sessions)
-            _state.update { it.copy(routes = routes, comparisons = comparisons, sessions = sessions, tags = tags, sessionTags = sessionTags) }
+            _state.update { it.copy(routes = routes, comparisons = comparisons, sessions = sessions, tags = tags, vehicleTags = vehicleTags, sessionTags = sessionTags) }
         }
     }
 
@@ -73,9 +75,10 @@ class TestDriveViewModel(app: Application) : AndroidViewModel(app) {
         val routes = dao.getAllRoutes()
         val comparisons = dao.getAllComparisons()
         val sessions = dao.getAllSessions()
-        val tags = dao.getAllTags()
+        val tags = dao.getTagsByKind(TagEntity.KIND_GENERIC)
+        val vehicleTags = dao.getTagsByKind(TagEntity.KIND_VEHICLE)
         val sessionTags = loadSessionTags(sessions)
-        _state.update { it.copy(routes = routes, comparisons = comparisons, sessions = sessions, tags = tags, sessionTags = sessionTags) }
+        _state.update { it.copy(routes = routes, comparisons = comparisons, sessions = sessions, tags = tags, vehicleTags = vehicleTags, sessionTags = sessionTags) }
     }
 
     /** 批量加载所有会话的附加 tag（sessionId -> tag 列表），避免每条单独查 */
@@ -258,15 +261,15 @@ class TestDriveViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 更新驾驶记录的车型（主 tag） */
+    /** 更新驾驶记录的车型（主标签，独立车型库） */
     fun updateSessionVehicle(sessionId: Long, vehicle: String) {
         viewModelScope.launch {
             val session = dao.getSession(sessionId) ?: return@launch
             val v = vehicle.trim()
             dao.updateSession(session.copy(vehicle = v))
-            // 主 tag 同步进标签库（若不存在则创建）
+            // 车型同步进车型库（kind=VEHICLE，若不存在则创建）
             if (v.isNotEmpty() && dao.getTagByName(v) == null) {
-                dao.insertTag(TagEntity(name = v))
+                dao.insertTag(TagEntity(name = v, kind = TagEntity.KIND_VEHICLE))
             }
             reloadLists()
         }
@@ -283,7 +286,7 @@ class TestDriveViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 新建标签（返回新 tagId，供 UI 直接选中） */
+    /** 新建附加标签（kind=GENERIC），返回新 tagId */
     fun createTag(name: String, onCreated: (Long) -> Unit = {}) {
         val n = name.trim()
         if (n.isEmpty()) return
@@ -292,7 +295,23 @@ class TestDriveViewModel(app: Application) : AndroidViewModel(app) {
             if (existing != null) {
                 onCreated(existing.tagId)
             } else {
-                val id = dao.insertTag(TagEntity(name = n))
+                val id = dao.insertTag(TagEntity(name = n, kind = TagEntity.KIND_GENERIC))
+                onCreated(id)
+            }
+            reloadLists()
+        }
+    }
+
+    /** 新建车型（kind=VEHICLE），返回新 tagId；用于主标签（车型库） */
+    fun createVehicle(name: String, onCreated: (Long) -> Unit = {}) {
+        val n = name.trim()
+        if (n.isEmpty()) return
+        viewModelScope.launch {
+            val existing = dao.getTagByName(n)
+            if (existing != null) {
+                onCreated(existing.tagId)
+            } else {
+                val id = dao.insertTag(TagEntity(name = n, kind = TagEntity.KIND_VEHICLE))
                 onCreated(id)
             }
             reloadLists()

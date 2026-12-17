@@ -71,15 +71,22 @@ data class ComparisonEntity(
     val createdAt: Long
 )
 
-/** 标签（可自由创建/删除，全局复用，如车型/驾驶员/路况/天气） */
+/** 标签（可自由创建/删除，全局复用，如车型/驾驶员/路况/天气）。
+ *  kind 区分：VEHICLE=车型（主标签库），GENERIC=通用附加标签（路况/天气/驾驶员等）。 */
 @Entity(
     tableName = "tags",
     indices = [androidx.room.Index(value = ["name"], unique = true)]
 )
 data class TagEntity(
     @PrimaryKey(autoGenerate = true) val tagId: Long = 0,
-    val name: String
-)
+    val name: String,
+    val kind: String = KIND_GENERIC
+) {
+    companion object {
+        const val KIND_VEHICLE = "VEHICLE"
+        const val KIND_GENERIC = "GENERIC"
+    }
+}
 
 /** 会话-标签关联（多对多；主 tag 存 sessions.vehicle，其余 tag 存这里） */
 @Entity(

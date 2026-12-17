@@ -10,7 +10,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 @Database(
     entities = [RouteEntity::class, SegmentEntity::class, SessionEntity::class,
         MetricEntity::class, ComparisonEntity::class, TagEntity::class, SessionTagEntity::class],
-    version = 8,
+        version = 9,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -145,6 +145,20 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v8 -> v9：tags 表新增 kind 列，区分「车型（主标签库）」与「通用附加标签」。
+         * 迁移：把现有 tags 中名字等于某个 session.vehicle 的标记为 VEHICLE，其余 GENERIC。
+         */
+        private val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE tags ADD COLUMN kind TEXT NOT NULL DEFAULT 'GENERIC'")
+                db.execSQL("""
+                    UPDATE tags SET kind = 'VEHICLE'
+                    WHERE name IN (SELECT DISTINCT vehicle FROM sessions WHERE vehicle IS NOT NULL AND trim(vehicle) <> '')
+                """.trimIndent())
+            }
+        }
+
         fun get(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -152,7 +166,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "testdrive.db"
                 )
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
                 .build().also { INSTANCE = it }
             }
         }

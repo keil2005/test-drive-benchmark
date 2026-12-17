@@ -111,6 +111,7 @@ class MainActivity : ComponentActivity() {
                     onUpdateSessionVehicle = { id, vehicle -> vm.updateSessionVehicle(id, vehicle) },
                     onUpdateSessionTags = { id, tagIds -> vm.updateSessionTags(id, tagIds) },
                     onCreateTag = { name, cb -> vm.createTag(name, cb) },
+                    onCreateVehicle = { name, cb -> vm.createVehicle(name, cb) },
                     onDeleteTag = { tagId -> vm.deleteTag(tagId) }
                 )
             }
@@ -191,6 +192,7 @@ fun TestDriveScreen(
     onUpdateSessionVehicle: (Long, String) -> Unit,
     onUpdateSessionTags: (Long, List<Long>) -> Unit,
     onCreateTag: (String, (Long) -> Unit) -> Unit,
+    onCreateVehicle: (String, (Long) -> Unit) -> Unit,
     onDeleteTag: (Long) -> Unit
 ) {
     Scaffold(
@@ -200,7 +202,7 @@ fun TestDriveScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(16.dp)
+                .padding(horizontal = 16.dp)
         ) {
             // 页面状态切换淡入淡出
             Crossfade(targetState = state.phase) { phase ->
@@ -214,7 +216,7 @@ fun TestDriveScreen(
                         state, onStartCalibration, onStartRecording, onProcess,
                         onProcessBatch,
                         onDeleteSession, onDeleteComparison, onUpdateSessionNote,
-                        onUpdateSessionVehicle, onUpdateSessionTags, onCreateTag, onDeleteTag
+                        onUpdateSessionVehicle, onUpdateSessionTags, onCreateTag, onCreateVehicle, onDeleteTag
                     )
                 }
             }
@@ -551,6 +553,7 @@ fun HomeScreen(
     onUpdateSessionVehicle: (Long, String) -> Unit,
     onUpdateSessionTags: (Long, List<Long>) -> Unit,
     onCreateTag: (String, (Long) -> Unit) -> Unit,
+    onCreateVehicle: (String, (Long) -> Unit) -> Unit,
     onDeleteTag: (Long) -> Unit
 ) {
     // 多选比对集合（勾选哪些驾驶记录参与比对）
@@ -564,6 +567,8 @@ fun HomeScreen(
     var pendingNoteEdit by remember { mutableStateOf<SessionEntity?>(null) }
     // 待编辑标签的会话
     var pendingTagsEdit by remember { mutableStateOf<SessionEntity?>(null) }
+    // 展开的日期抽屉（yyyy-MM-dd）
+    var expandedDates by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     // 对比结果分组（按 base+trial，组内按路段排序）——纯计算，缓存避免列表滚动时反复 groupBy/sortedBy
     val groupedComparisons = remember(state.comparisons) {
@@ -573,18 +578,57 @@ fun HomeScreen(
                 segs.sumOf { it.endMeter - it.startMeter }) }
     }
 
-    // 整页单 LazyColumn，会话与对比结果都作为 item，保证任何内容都能滚动可见
-    LazyColumn(
-        Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        // 顶部 hero（品牌渐变 + 标语）
-        item(key = "hero") {
-            BrandHero()
-        }
-        // 操作区：标定 + 录制 左右并排
-        item(key = "actions") {
+    // 驾驶记录按日期分组（yyyy-MM-dd，倒序）——纯计算，缓存
+    val sessionsByDate = remember(state.sessions) {
+        state.sessions
+            .groupBy { s -> sessionDateFmt.format(java.util.Date(s.startTime)) }
+            .toList()
+            .sortedByDescending { it.first }
+    }
+
+    // 勾选的会话按车型分组（用于开始对比按钮的概览提示）
+    val byVehicle = remember(state.sessions, selectedIds) {
+        state.sessions.filter { it.sessionId in selectedIds }
+            .groupBy { it.vehicle.trim().ifBlank { "未标注车型" } }
+    }
+    val canCompare = byVehicle.keys.size >= 2
+
+    Column(Modifier.fillMaxSize()) {
+        // ── 固定顶区：开始对比按钮 + 标定/录制（不随列表滚动）──
+        Column(Modifier.fillMaxWidth()) {
+            Button(
+                onClick = {
+                    val groups = byVehicle.values.filter { it.isNotEmpty() }
+                    val pairs = mutableListOf<Pair<Long, Long>>()
+                    for (bi in groups.indices) {
+                        for (tj in bi + 1 until groups.size) {
+                            for (b in groups[bi]) {
+                                for (t in groups[tj]) {
+                                    pairs.add(b.sessionId to t.sessionId)
+                                }
+                            }
+                        }
+                    }
+                    if (pairs.isNotEmpty()) onProcessBatch(pairs)
+                },
+                enabled = canCompare,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (canCompare) "开始对比" else "开始对比（需勾选多个车型）")
+            }
+            if (selectedIds.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "已勾选 ${selectedIds.size} 条：" +
+                        byVehicle.entries.joinToString("；") { "${it.key} ${it.value.size} 条" } +
+                        (if (canCompare) " → 将两两对比" else " → 需至少两个车型"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (canCompare) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            // 标定 + 录制 左右并排
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -602,145 +646,112 @@ fun HomeScreen(
                     Text("开始录制")
                 }
             }
+            Spacer(Modifier.height(12.dp))
         }
 
-        // 会话标题
-        item(key = "header_sessions") {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("驾驶记录", style = MaterialTheme.typography.titleMedium)
-                Text("点右侧图标删除 / 编辑备注", style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-
-        // 会话列表
-        if (state.sessions.isEmpty()) {
-            item(key = "sessions_empty") { Text("暂无会话，先录制一段行程", style = MaterialTheme.typography.bodyMedium) }
-        } else {
-            items(state.sessions, key = { "session_${it.sessionId}" }) { s ->
-                val isSelected = s.sessionId in selectedIds
-                SessionCard(s, isSelected,
-                    additionalTags = state.sessionTags[s.sessionId] ?: emptyList(),
-                    onToggleSelect = {
-                        if (s.status == "DONE") {
-                            selectedIds = if (isSelected) selectedIds - s.sessionId
-                                else selectedIds + s.sessionId
-                        }
-                    },
-                    onDelete = {
-                        selectedIds = selectedIds - s.sessionId
-                        pendingDelete = s
-                    },
-                    onEditNote = {
-                        pendingNoteEdit = s
-                    },
-                    onEditTags = {
-                        pendingTagsEdit = s
-                    })
-            }
-        }
-
-        // 对比按钮（按车型分组，跨车型两两配对）
-        item(key = "btn_compare") {
-            // 勾选的会话按车型分组；仅当 sessions/selectedIds 变化时重算
-            val byVehicle = remember(state.sessions, selectedIds) {
-                state.sessions.filter { it.sessionId in selectedIds }
-                    .groupBy { it.vehicle.trim().ifBlank { "未标注车型" } }
-            }
-            // 可对比条件：至少 2 个车型分组，且每组至少 1 条
-            val canCompare = byVehicle.keys.size >= 2
-            Column {
-                Button(
-                    onClick = {
-                        val groups = byVehicle.values.filter { it.isNotEmpty() }
-                        // 跨车型两两配对，收集所有 (base, trial) 对，一次性批量入队
-                        val pairs = mutableListOf<Pair<Long, Long>>()
-                        for (bi in groups.indices) {
-                            for (tj in bi + 1 until groups.size) {
-                                for (b in groups[bi]) {
-                                    for (t in groups[tj]) {
-                                        pairs.add(b.sessionId to t.sessionId)
-                                    }
-                                }
-                            }
-                        }
-                        if (pairs.isNotEmpty()) onProcessBatch(pairs)
-                    },
-                    enabled = canCompare,
-                    modifier = Modifier.fillMaxWidth()
+        // ── 滚动区：驾驶记录（日期抽屉）+ 对比结果 ──
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // 会话标题
+            item(key = "header_sessions") {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(if (canCompare) "开始对比" else "开始对比（需勾选多个车型）")
-                }
-                // 已勾选概览：按车型显示条数
-                if (selectedIds.isNotEmpty()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "已勾选 ${selectedIds.size} 条：" +
-                            byVehicle.entries.joinToString("；") { "${it.key} ${it.value.size} 条" } +
-                            (if (canCompare) " → 将两两对比" else " → 需至少两个车型"),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (canCompare) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "勾选要对比的驾驶记录，按车型自动分组，跨车型两两对比",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Text("驾驶记录", style = MaterialTheme.typography.titleMedium)
+                    Text("点右侧图标删除 / 编辑备注", style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-        }
 
-        // 对比结果标题
-        item(key = "header_comparisons") { Text("对比结果", style = MaterialTheme.typography.titleMedium) }
-
-        // 对比结果（按 base+trial 分组，每组多个路段）
-        if (state.comparisons.isEmpty()) {
-            item(key = "comparisons_empty") { Text("暂无对比结果", style = MaterialTheme.typography.bodyMedium) }
-        } else {
-            // 用顶部缓存的 groupedComparisons（base+trial 分组 + 组内排序 + 总里程）
-            groupedComparisons.forEach { (pair, sorted, totalMeters) ->
-                // 组标题：会话对 + 总里程 + 删除按钮
-                item(key = "grp_${pair.first}_${pair.second}") {
-                    val gBase = vehicleNameOf(pair.first, state.sessions)
-                    val gTrial = vehicleNameOf(pair.second, state.sessions)
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("$gBase vs $gTrial",
-                                style = MaterialTheme.typography.titleSmall)
-                            Text("总里程 %.2f km".format(totalMeters / 1000.0),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary)
-                        }
-                        TextButton(onClick = {
-                            // 删除该组所有对比记录
-                            pendingDeleteComparison = sorted.firstOrNull()
-                        }) {
-                            Icon(Icons.Outlined.Delete, contentDescription = "删除对比",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("删除", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // 会话列表（按日期分组，日期作为可折叠抽屉）
+            if (state.sessions.isEmpty()) {
+                item(key = "sessions_empty") { Text("暂无会话，先录制一段行程", style = MaterialTheme.typography.bodyMedium) }
+            } else {
+                sessionsByDate.forEach { (date, daySessions) ->
+                    item(key = "date_$date") {
+                        DateDrawerHeader(
+                            date = date,
+                            count = daySessions.size,
+                            expanded = date in expandedDates,
+                            onToggle = {
+                                expandedDates = if (date in expandedDates) expandedDates - date
+                                    else expandedDates + date
+                            }
+                        )
+                    }
+                    if (date in expandedDates) {
+                        items(daySessions, key = { "session_${it.sessionId}" }) { s ->
+                            val isSelected = s.sessionId in selectedIds
+                            SessionCard(s, isSelected,
+                                additionalTags = state.sessionTags[s.sessionId] ?: emptyList(),
+                                onToggleSelect = {
+                                    if (s.status == "DONE") {
+                                        selectedIds = if (isSelected) selectedIds - s.sessionId
+                                            else selectedIds + s.sessionId
+                                    }
+                                },
+                                onDelete = {
+                                    selectedIds = selectedIds - s.sessionId
+                                    pendingDelete = s
+                                },
+                                onEditNote = {
+                                    pendingNoteEdit = s
+                                },
+                                onEditTags = {
+                                    pendingTagsEdit = s
+                                })
                         }
                     }
                 }
-                items(sorted, key = { "cmp_${it.comparisonId}" }) { c ->
-                    ComparisonCard(
-                        c,
-                        state.sessions,
-                        expandedComparison == c.comparisonId
-                    ) {
-                        expandedComparison = if (expandedComparison == c.comparisonId) null else c.comparisonId
+            }
+
+            // 对比结果标题
+            item(key = "header_comparisons") { Text("对比结果", style = MaterialTheme.typography.titleMedium) }
+
+            // 对比结果（按 base+trial 分组）
+            if (state.comparisons.isEmpty()) {
+                item(key = "comparisons_empty") { Text("暂无对比结果", style = MaterialTheme.typography.bodyMedium) }
+            } else {
+                groupedComparisons.forEach { (pair, sorted, totalMeters) ->
+                    item(key = "grp_${pair.first}_${pair.second}") {
+                        val gBase = vehicleNameOf(pair.first, state.sessions)
+                        val gTrial = vehicleNameOf(pair.second, state.sessions)
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("$gBase vs $gTrial",
+                                    style = MaterialTheme.typography.titleSmall)
+                                Text("总里程 %.2f km".format(totalMeters / 1000.0),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary)
+                            }
+                            TextButton(onClick = {
+                                pendingDeleteComparison = sorted.firstOrNull()
+                            }) {
+                                Icon(Icons.Outlined.Delete, contentDescription = "删除对比",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("删除", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    items(sorted, key = { "cmp_${it.comparisonId}" }) { c ->
+                        ComparisonCard(
+                            c,
+                            state.sessions,
+                            expandedComparison == c.comparisonId
+                        ) {
+                            expandedComparison = if (expandedComparison == c.comparisonId) null else c.comparisonId
+                        }
                     }
                 }
             }
@@ -826,31 +837,32 @@ fun HomeScreen(
         )
     }
 
-    // 标签编辑对话框（主 tag 单选 + 附加 tag 多选 + 新建/删除 tag）
+    // 标签编辑对话框（主标签=车型单选 + 附加标签多选 + 新建车型/标签 + 管理）
     pendingTagsEdit?.let { s ->
         var mainVehicle by remember(s.sessionId) { mutableStateOf(s.vehicle) }
         var selectedExtraIds by remember(s.sessionId) {
             mutableStateOf((state.sessionTags[s.sessionId] ?: emptyList()).map { it.tagId }.toSet())
         }
+        var newVehicleName by remember(s.sessionId) { mutableStateOf("") }
         var newTagName by remember(s.sessionId) { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { pendingTagsEdit = null },
             title = { Text("编辑标签") },
             text = {
                 Column {
-                    // 主标签（单选）
-                    Text("主标签（用于跨车型配对，如车型）", style = MaterialTheme.typography.labelMedium,
+                    // 主标签（车型，单选）
+                    Text("车型（主标签）", style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(6.dp))
-                    if (state.tags.isEmpty()) {
-                        Text("暂无标签，先在下方输入框创建", style = MaterialTheme.typography.bodySmall,
+                    if (state.vehicleTags.isEmpty()) {
+                        Text("暂无车型，先在下方输入框创建", style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     } else {
                         androidx.compose.foundation.layout.FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            state.tags.forEach { t ->
+                            state.vehicleTags.forEach { t ->
                                 val sel = t.name == mainVehicle
                                 androidx.compose.material3.FilterChip(
                                     selected = sel,
@@ -860,8 +872,33 @@ fun HomeScreen(
                             }
                         }
                     }
+                    // 新建车型
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = newVehicleName,
+                            onValueChange = { newVehicleName = it },
+                            modifier = Modifier.weight(1f),
+                            placeholder = { Text("新建车型名") },
+                            singleLine = true
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(
+                            onClick = {
+                                val n = newVehicleName.trim()
+                                if (n.isNotEmpty()) {
+                                    onCreateVehicle(n) { id ->
+                                        // 新建车型后直接设为主标签（车型）
+                                        mainVehicle = state.vehicleTags.firstOrNull { it.tagId == id }?.name ?: n
+                                    }
+                                    newVehicleName = ""
+                                }
+                            }
+                        ) {
+                            Text("添加车型")
+                        }
+                    }
                     Spacer(Modifier.height(12.dp))
-                    // 附加标签（多选）
+                    // 附加标签（多选，路况/天气/驾驶员等）
                     Text("附加标签（可选，如路况/天气/驾驶员）", style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(6.dp))
@@ -886,14 +923,13 @@ fun HomeScreen(
                             }
                         }
                     }
-                    Spacer(Modifier.height(12.dp))
-                    // 新建标签
+                    // 新建附加标签
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(
                             value = newTagName,
                             onValueChange = { newTagName = it },
                             modifier = Modifier.weight(1f),
-                            placeholder = { Text("新建标签名") },
+                            placeholder = { Text("新建附加标签名") },
                             singleLine = true
                         )
                         Spacer(Modifier.width(8.dp))
@@ -902,21 +938,17 @@ fun HomeScreen(
                                 val n = newTagName.trim()
                                 if (n.isNotEmpty()) {
                                     onCreateTag(n) { id ->
-                                        // 新建后默认作为附加标签选中（主标签保持不动，除非为空）
                                         selectedExtraIds = selectedExtraIds + id
-                                        if (mainVehicle.isBlank()) {
-                                            // 若主标签为空，且用户想设为主标签，可由下一个 chip 点击决定
-                                        }
                                     }
                                     newTagName = ""
                                 }
                             }
                         ) {
-                            Text("添加")
+                            Text("添加标签")
                         }
                     }
                     // 管理已有标签（删除）
-                    if (state.tags.isNotEmpty()) {
+                    if (state.tags.isNotEmpty() || state.vehicleTags.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
                         Text("管理标签（点 × 删除）", style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -924,7 +956,7 @@ fun HomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            state.tags.forEach { t ->
+                            (state.vehicleTags + state.tags).forEach { t ->
                                 androidx.compose.material3.InputChip(
                                     selected = false,
                                     onClick = {},
@@ -958,41 +990,6 @@ fun HomeScreen(
                 TextButton(onClick = { pendingTagsEdit = null }) { Text("取消") }
             }
         )
-    }
-}
-
-/** 首页顶部 hero：品牌渐变背景 + 仪表盘图标 + 标语 */
-@Composable
-private fun BrandHero() {
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
-            .background(
-                Brush.linearGradient(
-                    listOf(Color(0xFF0A58CA), Color(0xFF1565C0), Color(0xFF0D47A1))
-                )
-            )
-            .padding(16.dp)
-    ) {
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // 仪表盘图标（复用启动图标前景意象，白色）
-            Icon(
-                painter = painterResource(R.drawable.ic_notify),
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(36.dp)
-            )
-            Spacer(Modifier.width(12.dp))
-            Text(
-                "跨车型试驾对比 · 滤震 / NVH / 加速",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Color.White.copy(alpha = 0.9f)
-            )
-        }
     }
 }
 
@@ -1041,18 +1038,16 @@ fun ComparisonCard(
         com.keilz.testdrive.ui.interpolateGeoAtMeter(refFixes, m)
     }
 
-    // 折叠态结论摘要：取首要指标（rms_vertical 滤震）的胜负
-    val primary = results.firstOrNull { it.metric == "rms_vertical" } ?: results.firstOrNull()
-    val verdict = when {
-        primary == null -> null
-        primary.better == true -> "$trialLabel 更优"
-        primary.better == false -> "$baseLabel 更优"
+    // 折叠态结论摘要：统一综合判定（与雷达图/横幅同口径），不再只看 rms_vertical 单指标
+    val overall = com.keilz.testdrive.ui.overallVerdict(results)
+    val verdict = when (overall) {
+        1 -> "$trialLabel 更优"
+        -1 -> "$baseLabel 更优"
         else -> "两车相当"
     }
-    val verdictColor = when {
-        primary == null -> MaterialTheme.colorScheme.onSurfaceVariant
-        primary.better == true -> good
-        primary.better == false -> trialRed
+    val verdictColor = when (overall) {
+        1 -> good
+        -1 -> trialRed
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
@@ -1107,7 +1102,8 @@ fun ComparisonCard(
                         // 一句话核心结论横幅（不埋底部，展开即见）
                         VerdictBanner(results, baseLabel, trialLabel)
                         Spacer(Modifier.height(8.dp))
-                        RadarChart(results)
+                        RadarChart(results, baseLabel = baseLabel, trialLabel = trialLabel,
+                            baseColor = baseBlue, trialColor = trialRed)
                         Spacer(Modifier.height(8.dp))
                         ComparisonResultView(results, baseLabel, trialLabel)
                     }
@@ -1433,9 +1429,42 @@ private fun abs(x: Float) = kotlin.math.abs(x)
 /** 会话时间格式化器（顶层复用，避免每次重组新建 SimpleDateFormat）。仅主线程调用，线程安全。 */
 private val sessionTimeFmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
 
+/** 会话日期分组格式化器（yyyy-MM-dd），用于驾驶记录按日期分抽屉。 */
+private val sessionDateFmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault())
+
+/** 驾驶记录日期抽屉头：显示日期 + 条数，点击折叠/展开。 */
+@Composable
+private fun DateDrawerHeader(
+    date: String,
+    count: Int,
+    expanded: Boolean,
+    onToggle: () -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+            contentDescription = if (expanded) "收起" else "展开",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(date, style = MaterialTheme.typography.titleSmall)
+        Spacer(Modifier.weight(1f))
+        Text("$count 条", style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
 /**
  * 一句话核心结论横幅（展开对比即见，不埋底部）。
- * 从首要指标（滤震 RMS）给出方向性结论 + 提示噪声/振动口径。
+ * 用统一综合判定（与雷达图/折叠态 badge 同口径），不再只看滤震 RMS 单指标。
  */
 @Composable
 private fun VerdictBanner(
@@ -1443,15 +1472,15 @@ private fun VerdictBanner(
     baseLabel: String = "基准",
     trialLabel: String = "试驾"
 ) {
-    val primary = results.firstOrNull { it.metric == "rms_vertical" } ?: results.firstOrNull()
     val hasNvh = results.any { it.metric == "spl_dba" }
     val good = com.keilz.testdrive.ui.goodColor()
+    val overall = com.keilz.testdrive.ui.overallVerdict(results)
 
     val (text, color) = when {
-        primary == null -> "本次对比数据不足，无法下结论" to MaterialTheme.colorScheme.onSurfaceVariant
-        primary.better == true -> "本次对比 $trialLabel 滤震更优" to good
-        primary.better == false -> "本次对比 $baseLabel 滤震更优" to MaterialTheme.colorScheme.onSurfaceVariant
-        else -> "本次对比两车滤震相当" to MaterialTheme.colorScheme.onSurfaceVariant
+        results.isEmpty() -> "本次对比数据不足，无法下结论" to MaterialTheme.colorScheme.onSurfaceVariant
+        overall == 1 -> "本次对比 $trialLabel 综合更优" to good
+        overall == -1 -> "本次对比 $baseLabel 综合更优" to MaterialTheme.colorScheme.onSurfaceVariant
+        else -> "本次对比两车综合相当" to MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     Surface(
